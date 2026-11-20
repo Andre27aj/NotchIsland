@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>NotchIsland</string>
+    <key>CFBundleDisplayName</key><string>NotchIsland</string>
+    <key>CFBundleIdentifier</key><string>com.ajoaquim.notchisland</string>
+    <key>CFBundleExecutable</key><string>NotchIsland</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.3.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>NotchIsland affiche la batterie de tes AirPods quand ils se connectent.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>NotchIsland mesure le niveau du son pour animer l'onde (rien n'est enregistré).</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>NotchIsland lit le morceau en cours et contrôle Spotify / Musique.</string>
+</dict>
+</plist>

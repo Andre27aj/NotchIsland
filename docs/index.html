@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NotchIsland: a Dynamic Island for your Mac</title>
+<meta name="description" content="Turn your MacBook notch into a Dynamic Island: music, AirPods, notifications, battery. Free & open source.">
+<link rel="icon" href="logo.svg">
+<meta property="og:title" content="NotchIsland">
+<meta property="og:description" content="Turn your MacBook notch into a Dynamic Island.">
+<style>
+/* VOICE: product launch, confident and playful
+   IDEA: the page IS a MacBook screen, its notch alive
+   PICTURE: a live notch cycling through music, AirPods, notification, battery
+   COLOUR and TYPE: night wallpaper, black island, green accent / system SF
+   LAYOUT: hero screen, features grid, install, footer */
+:root{--bg:#07080d;--ink:#f4f5f8;--mute:#9a9cab;--acc:#1ed760;--card:#11131c;--line:#22253a}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Helvetica Neue",Arial,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+.wrap{max-width:1120px;margin:auto;padding:0 max(5vw,16px)}
+nav{display:flex;align-items:center;justify-content:space-between;padding:22px 0}
+nav .brand{display:flex;gap:10px;align-items:center;font-weight:700;font-size:18px;text-decoration:none}
+nav .brand img{width:34px;height:34px}
+nav .links{display:flex;gap:22px;font-size:15px;color:var(--mute)}
+nav .links a{text-decoration:none}nav .links a:hover{color:var(--ink)}
+
+/* hero */
+.hero{text-align:center;padding:30px 0 10px}
+h1{font-size:clamp(38px,6.5vw,72px);line-height:1.02;letter-spacing:-.03em;margin:0 0 18px;text-wrap:balance}
+h1 span{background:linear-gradient(90deg,#1ed760,#5af0c8 40%,#9646ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{font-size:clamp(17px,2vw,20px);color:var(--mute);max-width:620px;margin:0 auto 30px}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:8px;min-height:50px;padding:0 24px;border-radius:14px;font-weight:650;font-size:16px;text-decoration:none;border:0;cursor:pointer;transition:transform .15s}
+.btn:hover{transform:translateY(-2px)}
+.btn.main{background:var(--ink);color:#000}
+.btn.ghost{background:var(--card);border:1px solid var(--line);color:var(--ink)}
+.btn:focus-visible{outline:3px solid var(--acc);outline-offset:3px}
+
+/* the mac screen */
+.screen{position:relative;margin:56px auto 0;max-width:980px;aspect-ratio:16/9.6;border-radius:22px 22px 8px 8px;overflow:hidden;border:10px solid #16171d;border-bottom-width:14px;box-shadow:0 40px 120px -20px #1ed76033,0 30px 80px #000c;
+  background:radial-gradient(circle at 80% 90%,#ff8a5b55,transparent 45%),radial-gradient(circle at 10% 100%,#4f7dff55,transparent 50%),linear-gradient(135deg,#141a3d,#3c2161 55%,#a8456e)}
+.menubar{position:absolute;inset:0 0 auto;height:30px;background:#0004;backdrop-filter:blur(10px);display:flex;justify-content:space-between;align-items:center;padding:0 16px;font-size:12.5px;color:#fffd}
+.menubar b{margin-right:16px}
+.island{position:absolute;top:0;left:50%;transform:translateX(-50%);background:#000;border-radius:0 0 14px 14px;width:190px;height:30px;overflow:hidden;
+  transition:width .55s cubic-bezier(.3,1.4,.5,1),height .55s cubic-bezier(.3,1.4,.5,1),border-radius .55s;z-index:2;cursor:pointer}
+.island.wings{width:270px}
+.island.banner{width:min(440px,86%);height:96px;border-radius:0 0 28px 28px}
+.island.open{width:min(500px,92%);height:178px;border-radius:0 0 30px 30px}
+.layer{position:absolute;inset:0;opacity:0;transition:opacity .25s;pointer-events:none}
+.layer.on{opacity:1;transition-delay:.18s}
+.row{display:flex;align-items:center;gap:12px;padding:0 18px}
+.wingsrow{height:30px;justify-content:space-between;padding:0 10px}
+.art{flex:none;border-radius:6px;background:linear-gradient(135deg,var(--a1,#ff7a59),var(--a2,#ff2f7d))}
+.eq{display:flex;gap:2.5px;align-items:center;height:16px}
+.eq i{display:block;width:3px;border-radius:2px;background:var(--eq,#ff6a6a);height:100%;animation:eq .8s ease-in-out infinite alternate}
+.eq i:nth-child(2){animation-duration:.6s;animation-delay:-.2s}.eq i:nth-child(3){animation-duration:.5s;animation-delay:-.35s}
+.eq i:nth-child(4){animation-duration:.7s;animation-delay:-.1s}.eq i:nth-child(5){animation-duration:.55s;animation-delay:-.25s}
+@keyframes eq{from{transform:scaleY(.25)}to{transform:scaleY(1)}}
+.head{height:30px;justify-content:space-between;font-size:12px;color:#fffc}
+.title{font-weight:700;font-size:15px}.artist{font-size:12.5px;color:var(--mute)}
+.ctrl{margin-left:auto;display:flex;gap:16px;align-items:center;font-size:18px}
+.prog{display:flex;align-items:center;gap:8px;font-size:10.5px;color:var(--mute);padding:10px 18px 0}
+.bar{flex:1;height:4px;border-radius:2px;background:#ffffff2e;overflow:hidden}
+.bar b{display:block;height:100%;width:30%;background:var(--eq,#ff6a6a);animation:prog 14s linear infinite}
+@keyframes prog{to{width:95%}}
+.ring{position:relative;width:32px;height:32px;flex:none}
+.ring svg{width:32px;height:32px;transform:rotate(-90deg)}
+.ring circle{fill:none;stroke-width:4}
+.ring .v{stroke:#2fd36b;stroke-linecap:round;stroke-dasharray:88;stroke-dashoffset:88;transition:stroke-dashoffset 1s .3s ease-out}
+.on .ring .v{stroke-dashoffset:var(--o)}
+.ring span{position:absolute;inset:0;display:grid;place-items:center;font-size:10px;font-weight:700}
+.rl{font-size:9px;color:var(--mute);text-align:center;margin-top:2px}
+.ic{width:34px;height:34px;flex:none;border-radius:9px;display:grid;place-items:center;font-size:18px}
+.low{color:#ff453a;animation:blink 1.2s ease-in-out infinite}
+@keyframes blink{50%{opacity:.4}}
+.hint{position:absolute;bottom:18px;left:0;right:0;text-align:center;font-size:13px;color:#fffa}
+.dots{display:flex;gap:6px;justify-content:center;margin-top:16px}
+.dots button{width:8px;height:8px;border-radius:50%;border:0;background:var(--line);padding:0;cursor:pointer}
+.dots button.on{background:var(--ink);width:22px;border-radius:4px}
+
+/* features */
+section{padding:clamp(56px,8vw,110px) 0}
+h2{font-size:clamp(30px,4vw,44px);line-height:1.05;letter-spacing:-.02em;margin:0 0 12px;text-wrap:balance}
+.lead{color:var(--mute);max-width:600px;margin:0 0 40px;font-size:17px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:14px}
+.f{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px}
+.f .e{font-size:26px;margin-bottom:10px}
+.f h3{margin:0 0 6px;font-size:17px}
+.f p{margin:0;color:var(--mute);font-size:15px}
+.eco{margin-top:14px;display:flex;gap:16px;align-items:center;background:linear-gradient(90deg,#1ed76018,transparent);border:1px solid #1ed76044;border-radius:20px;padding:22px 24px}
+.eco p{margin:0;color:var(--mute)}.eco b{color:var(--ink)}
+
+/* install */
+.install{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:14px}
+.box{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:26px}
+.box h3{margin:0 0 4px;font-size:19px}
+.box .tag{display:inline-block;font-size:12px;font-weight:700;color:#000;background:var(--acc);padding:2px 9px;border-radius:99px;margin-left:6px;vertical-align:middle}
+.box p{color:var(--mute);margin:6px 0 16px;font-size:15px}
+.cmd{display:flex;align-items:center;gap:10px;background:#000;border:1px solid var(--line);border-radius:12px;padding:12px 12px 12px 16px}
+.cmd code{flex:1;font:13px/1.5 ui-monospace,Menlo,monospace;color:#d6ffe4;overflow-x:auto;white-space:nowrap}
+.copy{flex:none;min-height:36px;padding:0 14px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-weight:600;cursor:pointer}
+.steps{margin:0;padding-left:20px;color:var(--mute);font-size:15px}.steps li{margin:6px 0}
+.steps code{color:var(--ink);font-size:13px}
+.perm{margin-top:14px;font-size:14px;color:var(--mute)}
+footer{border-top:1px solid var(--line);padding:30px 0 50px;color:var(--mute);font-size:14px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+@media(max-width:600px){nav .links a:not(.gh){display:none}.screen{border-width:6px}.island.open{height:170px}.ctrl{gap:10px;font-size:15px}.title{font-size:13px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="#"><img src="logo.svg" alt="">NotchIsland</a>
+    <div class="links"><a href="#features">Features</a><a href="#install">Install</a><a class="gh" href="https://github.com/Andre27aj/NotchIsland">GitHub ↗</a></div>
+  </nav>
+
+  <header class="hero">
+    <h1>Your notch,<br><span>finally useful.</span></h1>
+    <p class="sub">NotchIsland turns the MacBook notch into a Dynamic Island: music, AirPods, notifications and battery, right where your eyes already are. Free and open source.</p>
+    <div class="cta">
+      <a class="btn main" href="#install">⬇ Get NotchIsland</a>
+      <a class="btn ghost" href="https://github.com/Andre27aj/NotchIsland">★ Star on GitHub</a>
+    </div>
+
+    <div class="screen" id="screen">
+      <div class="menubar"><span><b>Finder</b>File&nbsp;&nbsp;Edit&nbsp;&nbsp;View&nbsp;&nbsp;Go</span><span id="clock">Fri 20 Nov 13:47</span></div>
+
+      <div class="island" id="island" aria-label="NotchIsland live demo">
+        <!-- music wings -->
+        <div class="layer" data-s="wings">
+          <div class="row wingsrow"><div class="art" style="width:20px;height:20px"></div><div class="eq"><i></i><i></i><i></i><i></i><i></i></div></div>
+        </div>
+        <!-- airpods -->
+        <div class="layer" data-s="airpods">
+          <div style="height:30px"></div>
+          <div class="row" style="height:66px">
+            <div class="ic" style="font-size:26px">🎧</div>
+            <div><div class="title" style="font-size:13px">André's AirPods Pro</div><div class="artist" style="font-size:11px">Connected</div></div>
+            <div style="margin-left:auto;display:flex;gap:10px">
+              <div><div class="ring" style="--o:13"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" stroke="#ffffff22"/><circle class="v" cx="16" cy="16" r="14"/></svg><span>85</span></div><div class="rl">L</div></div>
+              <div><div class="ring" style="--o:9"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" stroke="#ffffff22"/><circle class="v" cx="16" cy="16" r="14"/></svg><span>90</span></div><div class="rl">R</div></div>
+              <div><div class="ring" style="--o:44"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" stroke="#ffffff22"/><circle class="v" cx="16" cy="16" r="14"/></svg><span>50</span></div><div class="rl">Case</div></div>
+            </div>
+          </div>
+        </div>
+        <!-- notification -->
+        <div class="layer" data-s="notif">
+          <div style="height:30px"></div>
+          <div class="row" style="height:66px">
+            <div class="ic" style="background:#5865f2">💬</div>
+            <div style="flex:1"><div class="title" style="font-size:13px">Lucas</div><div class="artist" style="color:#fffb">gym at 6? 🏋️ leg day</div></div>
+            <div class="artist" style="font-size:10px">Discord</div>
+          </div>
+        </div>
+        <!-- low battery -->
+        <div class="layer" data-s="battery">
+          <div style="height:30px"></div>
+          <div class="row" style="height:66px">
+            <div class="ic low" style="font-size:24px">🪫</div>
+            <div><div class="title" style="font-size:13px">Low battery</div><div class="artist" style="font-size:11px">Plug in your charger</div></div>
+            <div class="low" style="margin-left:auto;font-weight:800;font-size:20px">20 %</div>
+          </div>
+        </div>
+        <!-- expanded -->
+        <div class="layer" data-s="open">
+          <div class="row head"><span>Fri 20 Nov 13:47</span><span>86% 🔋</span></div>
+          <div class="row" style="padding-top:8px">
+            <div class="art" style="width:58px;height:58px;border-radius:13px;box-shadow:0 0 22px #ff4f6e66"></div>
+            <div><div class="title">Neon Drive</div><div class="artist">Night Shift</div></div>
+            <div class="eq" style="margin-left:auto"><i></i><i></i><i></i><i></i><i></i></div>
+            <div class="ctrl" style="margin-left:6px"><span>⏮</span><span>⏸</span><span>⏭</span></div>
+          </div>
+          <div class="prog"><span>1:12</span><div class="bar"><b></b></div><span>3:41</span></div>
+        </div>
+      </div>
+      <div class="hint">Hover the notch ↑</div>
+    </div>
+    <div class="dots" id="dots"></div>
+  </header>
+
+  <section id="features">
+    <h2>Everything, at a glance.</h2>
+    <p class="lead">A tiny native app that lives in your notch. No Dock icon, no menu bar clutter: hover and it opens.</p>
+    <div class="grid">
+      <div class="f"><div class="e">🎵</div><h3>Now Playing</h3><p>Artwork, title and controls for Spotify &amp; Apple Music. Drag the progress bar to seek.</p></div>
+      <div class="f"><div class="e">🌊</div><h3>Live waveform</h3><p>Bars that follow the real audio level of your Mac, from YouTube and Discord to games. Silence means stillness.</p></div>
+      <div class="f"><div class="e">🎨</div><h3>Adaptive colors</h3><p>The waveform and progress bar pick up the dominant color of the album cover.</p></div>
+      <div class="f"><div class="e">🎧</div><h3>AirPods</h3><p>Connect them and the notch pops open with left, right and case battery rings.</p></div>
+      <div class="f"><div class="e">💬</div><h3>Notifications</h3><p>Discord, iMessage and any app show up briefly inside the notch.</p></div>
+      <div class="f"><div class="e">🔋</div><h3>Battery</h3><p>A charging animation when you plug in, a red alert at 20&nbsp;% and 10&nbsp;%.</p></div>
+      <div class="f"><div class="e">📁</div><h3>File shelf</h3><p>Drop files on the notch, drag them out anywhere, or AirDrop them in one click.</p></div>
+      <div class="f"><div class="e">🚀</div><h3>Launch at login</h3><p>Starts with your Mac and stays out of your way.</p></div>
+    </div>
+    <div class="eco"><div style="font-size:28px">🍃</div><p><b>Built to sip, not gulp.</b> Event-driven from top to bottom: players push their changes, the audio meter sleeps after 3&nbsp;s of silence, animations pause when nothing plays.</p></div>
+  </section>
+
+  <section id="install">
+    <h2>Install in 30 seconds.</h2>
+    <p class="lead">macOS 13 or later, Apple Silicon or Intel. Best on a MacBook with a notch.</p>
+    <div class="install">
+      <div class="box">
+        <h3>One command <span class="tag">Recommended</span></h3>
+        <p>Open Terminal, paste, press Enter. It builds the app on your Mac and launches it.</p>
+        <div class="cmd"><code id="cmd">curl -fsSL https://raw.githubusercontent.com/Andre27aj/NotchIsland/main/install.sh | bash</code><button class="copy" id="copy">Copy</button></div>
+        <p class="perm">Needs the Xcode Command Line Tools (<code>xcode-select --install</code>). The installer tells you if they're missing.</p>
+      </div>
+      <div class="box">
+        <h3>Download the app</h3>
+        <ol class="steps">
+          <li>Download <a href="https://github.com/Andre27aj/NotchIsland/releases/latest/download/NotchIsland.zip"><b>NotchIsland.zip</b></a> and unzip it.</li>
+          <li>Move <code>NotchIsland.app</code> to Applications.</li>
+          <li>Not notarized yet, so run once:<br><code>xattr -cr /Applications/NotchIsland.app</code></li>
+        </ol>
+        <div class="cta" style="justify-content:flex-start;margin-top:16px"><a class="btn main" href="https://github.com/Andre27aj/NotchIsland/releases/latest/download/NotchIsland.zip">⬇ NotchIsland.zip</a></div>
+      </div>
+    </div>
+    <p class="perm">🔐 macOS will ask for Automation (Spotify/Music), System audio and Accessibility. Each one unlocks a feature, and nothing ever leaves your Mac.</p>
+  </section>
+
+  <footer><span>Made with ❤️ by <a href="https://github.com/Andre27aj">André Joaquim</a> · MIT License</span><span><a href="https://github.com/Andre27aj/NotchIsland/issues">Report a bug</a></span></footer>
+</div>
+
+<script>
+{
+  const island = document.getElementById('island');
+  const layers = [...island.querySelectorAll('.layer')];
+  const dots = document.getElementById('dots');
+  const states = [
+    {s: 'wings', cls: 'wings', t: 2600},
+    {s: 'airpods', cls: 'banner', t: 3400},
+    {s: 'wings', cls: 'wings', t: 1800},
+    {s: 'notif', cls: 'banner', t: 3000},
+    {s: 'open', cls: 'open', t: 4200},
+    {s: 'battery', cls: 'banner', t: 3000},
+  ];
+  let i = 0, timer = null, hovering = false;
+
+  const show = (s, cls) => {
+    island.className = 'island ' + cls;
+    layers.forEach(l => {
+      const on = l.dataset.s === s;
+      // restart ring animations on each show
+      if (on && !l.classList.contains('on')) l.querySelectorAll('.ring .v').forEach(v => { v.style.transition = 'none'; v.getBoundingClientRect(); v.style.transition = ''; });
+      l.classList.toggle('on', on);
+    });
+  };
+  const paintDots = () => [...dots.children].forEach((d, k) => d.classList.toggle('on', k === i));
+  const step = () => {
+    const st = states[i];
+    show(st.s, st.cls);
+    paintDots();
+    timer = setTimeout(() => { i = (i + 1) % states.length; if (!hovering) step(); }, st.t);
+  };
+  dots.innerHTML = states.map((_, k) => `<button aria-label="State ${k + 1}"></button>`).join('');
+  [...dots.children].forEach((d, k) => d.addEventListener('click', () => { clearTimeout(timer); i = k; step(); }));
+
+  island.addEventListener('mouseenter', () => { hovering = true; clearTimeout(timer); show('open', 'open'); });
+  island.addEventListener('mouseleave', () => { hovering = false; step(); });
+  step();
+
+  document.getElementById('copy').addEventListener('click', async e => {
+    const b = e.currentTarget;
+    try { await navigator.clipboard.writeText(document.getElementById('cmd').textContent); b.textContent = 'Copied ✓'; }
+    catch { b.textContent = 'Select & ⌘C'; }
+    setTimeout(() => b.textContent = 'Copy', 2000);
+  });
+
+  const d = new Date();
+  document.getElementById('clock').textContent = d.toLocaleDateString('en-GB', {weekday: 'short', day: 'numeric', month: 'short'}) + ' ' + d.toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,144 @@
+<div align="center">
+
+<img src="docs/logo.svg" width="128" alt="NotchIsland logo"/>
+
+# NotchIsland
+
+**Turn your MacBook notch into a Dynamic Island.**
+Music, AirPods, notifications and battery, right where your eyes already are.
+
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000?logo=apple&logoColor=white)](#requirements)
+[![Swift](https://img.shields.io/badge/Swift-SwiftUI-F05138?logo=swift&logoColor=white)](Sources/main.swift)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1ed760)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/Andre27aj/NotchIsland?color=9646ff&label=release)](https://github.com/Andre27aj/NotchIsland/releases/latest)
+
+<br/>
+
+<img src="docs/demo.svg" width="760" alt="NotchIsland expanded over the menu bar"/>
+
+<br/>
+
+**[⬇️ Download](https://github.com/Andre27aj/NotchIsland/releases/latest/download/NotchIsland.zip)** · **[🌐 Website](https://andre27aj.github.io/NotchIsland/)** · **[🛠 Build from source](#build-from-source)**
+
+</div>
+
+---
+
+## ✨ Features
+
+| | |
+|---|---|
+| 🎵 **Now Playing** | Artwork, title, artist and controls for Spotify & Apple Music. Click or drag the progress bar to seek. |
+| 🌊 **Live waveform** | Little iPhone-style bars that follow the **real** audio level of your Mac (YouTube, Discord, games…). Silent = no animation. |
+| 🎨 **Adaptive colors** | The waveform and progress bar take the dominant color of the album cover. |
+| 🎧 **AirPods** | Connect your AirPods and the notch pops open with left / right / case battery rings. |
+| 💬 **Notifications** | Discord, iMessage and every other app show up briefly inside the notch. |
+| 🔋 **Battery** | Charging animation when you plug in, and a red alert at 20 % and 10 %. |
+| 📁 **File shelf** | Drop files on the notch, drag them back out anywhere, or AirDrop them in one click. |
+| 🚀 **Launch at login** | Starts with your Mac. No Dock icon, no clutter. |
+
+### Built to sip, not gulp 🔋
+
+NotchIsland is event-driven, with no busy loops:
+
+- Spotify & Music **push** their changes, so the app never polls them.
+- Battery and audio-device changes come from macOS notifications.
+- The audio meter only runs while something actually uses the speakers, and sleeps after 3 s of silence.
+- Animations run at 30 fps and are fully paused when nothing plays.
+- The mouse is tracked by events only; movements far from the notch are ignored instantly.
+
+---
+
+## 📦 Install
+
+### Option 1: one command (recommended)
+
+Open **Terminal** and paste:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Andre27aj/NotchIsland/main/install.sh | bash
+```
+
+It downloads the source, builds it on your Mac, installs it to `/Applications` and launches it.
+You need the Xcode Command Line Tools (`xcode-select --install`); the installer tells you if they're missing.
+
+### Option 2: download the app
+
+1. Download **[NotchIsland.zip](https://github.com/Andre27aj/NotchIsland/releases/latest/download/NotchIsland.zip)** and unzip it.
+2. Move `NotchIsland.app` to **Applications**.
+3. The app is not notarized by Apple, so run this once:
+   ```bash
+   xattr -cr /Applications/NotchIsland.app
+   ```
+   (or right-click the app → **Open** → **Open**).
+
+---
+
+## 🔐 Permissions
+
+macOS asks for a few permissions the first time. Each one unlocks a feature, and nothing ever leaves your Mac.
+
+| Permission | Why |
+|---|---|
+| **Automation → Spotify / Music** | Read the current track and control playback |
+| **System audio recording** | Measure the sound level to animate the waveform (nothing is recorded) |
+| **Accessibility** | Read incoming notifications to show them in the notch |
+
+You can refuse any of them; the related feature is simply disabled.
+
+---
+
+## 🖱 Usage
+
+- **Hover** the notch → it expands.
+- **Right-click** the expanded notch → *Launch at login* / *Quit*.
+- **Drag files** onto the notch → they go to the shelf. Double-click to open, drag out to move, ⇪ to AirDrop.
+- **Click the artwork** → opens the music app.
+
+---
+
+## Requirements
+
+- macOS **13 Ventura** or later (live audio waveform needs **14.2+**)
+- Apple Silicon or Intel
+- Best on a MacBook with a notch. On other screens a virtual notch sits under the menu bar.
+
+---
+
+## Build from source
+
+```bash
+git clone https://github.com/Andre27aj/NotchIsland.git
+cd NotchIsland
+./build.sh            # → build/NotchIsland.app
+./build.sh --install  # build + install + launch
+```
+
+No Xcode project needed: it's a single SwiftUI file (`Sources/main.swift`) compiled with `swiftc`.
+The icon is drawn in code (`Sources/icon.swift`).
+
+## Uninstall
+
+1. Right-click the expanded notch → uncheck **Launch at login** → **Quit**.
+2. Delete `/Applications/NotchIsland.app`.
+
+---
+
+## 🗺 Roadmap
+
+- [ ] Volume & brightness HUD in the notch
+- [ ] Scroll on the notch to change volume
+- [ ] Calendar: next event
+- [ ] Timer / Pomodoro in the notch wings
+- [ ] Clipboard history
+
+Ideas or bugs? **[Open an issue](https://github.com/Andre27aj/NotchIsland/issues)**. PRs are welcome!
+
+<div align="center">
+<br/>
+
+Made with ❤️ by **[André Joaquim](https://github.com/Andre27aj)** · MIT License
+
+If you like it, leave a ⭐. It really helps!
+
+</div>
