@@ -1339,8 +1339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.acceptsMouseMovedEvents = true
         panel.contentView = NSHostingView(rootView: NotchView(model: model))
 
-        layout()
-        panel.orderFrontRegardless()
+        layout()   // affiche le panneau seulement s'il y a un écran à encoche
 
         NotificationCenter.default.addObserver(self, selector: #selector(layout),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -1446,17 +1445,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func layout() {
-        screen = NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
+        // Uniquement sur un écran avec encoche (ex. MacBook) : sinon on se cache
+        guard let notched = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) else {
+            screen = nil
+            cancelHover()
+            model.expanded = false
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
+            return
+        }
+        screen = notched
         let f = screen.frame
-        if screen.safeAreaInsets.top > 0,
-           let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
+        if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
             model.notch = CGSize(width: f.width - l.width - r.width, height: screen.safeAreaInsets.top)
         } else {
-            model.notch = CGSize(width: 185, height: max(f.maxY - screen.visibleFrame.maxY, 24))
+            model.notch = CGSize(width: 185, height: screen.safeAreaInsets.top)
         }
         let s = model.maxExpandedSize
         panel.setFrame(NSRect(x: f.midX - s.width / 2, y: f.maxY - s.height, width: s.width, height: s.height),
                        display: true)
+        panel.orderFrontRegardless()
+    }
+
+    // MARK: Anti-déclenchement accidentel
+
+    /// Pendant la frappe, un frôlement du trackpad ne doit pas ouvrir le notch
+    private var isTyping: Bool {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 0.8
+    }
+
+    private var hoverWork: DispatchWorkItem?
+
+    private func cancelHover() {
+        hoverWork?.cancel()
+        hoverWork = nil
+    }
+
+    private func setExpanded(_ inside: Bool) {
+        model.expanded = inside
+        if inside { model.banner = nil }
+        panel.ignoresMouseEvents = !inside
+        if inside {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            if model.track != nil { model.refreshMedia() }
+        }
     }
 
     private func rect(_ s: CGSize, pad: CGFloat = 0) -> NSRect {
@@ -1482,15 +1514,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Pendant un glisser (fichier qui sort de l'étagère), on reste ouvert
         if model.expanded, !inside, dragging { return }
-        guard inside != model.expanded else { return }
-
-        model.expanded = inside
-        if inside { model.banner = nil }
-        panel.ignoresMouseEvents = !inside
-        if inside {
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-            if model.track != nil { model.refreshMedia() }
+        guard inside != model.expanded else {
+            if !inside { cancelHover() }
+            return
         }
+
+        if !inside {
+            cancelHover()
+            setExpanded(false)
+            return
+        }
+
+        // Fichier glissé depuis le Finder : ouverture immédiate
+        if dragging {
+            cancelHover()
+            setExpanded(true)
+            return
+        }
+
+        // On ignore pendant la frappe, et il faut rester un court instant dessus
+        guard !isTyping, hoverWork == nil else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.screen != nil else { return }
+            self.hoverWork = nil
+            guard !self.model.expanded, !self.isTyping,
+                  self.rect(self.model.size, pad: 2).contains(NSEvent.mouseLocation) else { return }
+            self.setExpanded(true)
+        }
+        hoverWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
     }
 }
 
