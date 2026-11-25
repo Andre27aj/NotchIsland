@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 import IOKit.ps
 import CoreAudio
+import AudioToolbox
+import CoreMediaIO
+import Combine
 import ServiceManagement
 import UniformTypeIdentifiers
 
@@ -401,6 +404,7 @@ final class NotificationWatcher {
 struct Battery: Equatable {
     var level: Int
     var charging: Bool
+    var minutesToFull: Int?
 }
 
 func readBattery() -> Battery? {
@@ -411,7 +415,8 @@ func readBattery() -> Battery? {
               let cur = d[kIOPSCurrentCapacityKey] as? Int,
               let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
         let onAC = (d[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
-        return Battery(level: cur * 100 / max, charging: onAC)
+        let toFull = d[kIOPSTimeToFullChargeKey] as? Int ?? -1     // -1 = macOS calcule encore
+        return Battery(level: cur * 100 / max, charging: onAC, minutesToFull: toFull > 0 ? toFull : nil)
     }
     return nil
 }
@@ -602,12 +607,499 @@ final class AudioMonitor {
     }
 }
 
+// MARK: - Réglages
+
+final class Prefs: ObservableObject {
+    static let shared = Prefs()
+    private static let d = UserDefaults.standard
+
+    @Published var music: Bool { didSet { Self.d.set(music, forKey: "pref.music") } }
+    @Published var notifications: Bool { didSet { Self.d.set(notifications, forKey: "pref.notifications") } }
+    @Published var airpods: Bool { didSet { Self.d.set(airpods, forKey: "pref.airpods") } }
+    @Published var lowBattery: Bool { didSet { Self.d.set(lowBattery, forKey: "pref.lowBattery") } }
+    @Published var charging: Bool { didSet { Self.d.set(charging, forKey: "pref.charging") } }
+    @Published var hud: Bool { didSet { Self.d.set(hud, forKey: "pref.hud") } }
+    @Published var privacy: Bool { didSet { Self.d.set(privacy, forKey: "pref.privacy") } }
+    @Published var autoUpdate: Bool { didSet { Self.d.set(autoUpdate, forKey: "pref.autoUpdate") } }
+    /// Temps de survol avant l'ouverture (s)
+    @Published var hoverDelay: Double { didSet { Self.d.set(hoverDelay, forKey: "pref.hoverDelay") } }
+    /// Le survol est ignoré pendant ce temps après une frappe (s)
+    @Published var typingGuard: Double { didSet { Self.d.set(typingGuard, forKey: "pref.typingGuard") } }
+
+    private init() {
+        let d = Self.d
+        d.register(defaults: [
+            "pref.music": true, "pref.notifications": true, "pref.airpods": true, "pref.lowBattery": true,
+            "pref.charging": true, "pref.hud": true, "pref.privacy": true, "pref.autoUpdate": true,
+            "pref.hoverDelay": 0.15, "pref.typingGuard": 0.8,
+        ])
+        music = d.bool(forKey: "pref.music")
+        notifications = d.bool(forKey: "pref.notifications")
+        airpods = d.bool(forKey: "pref.airpods")
+        lowBattery = d.bool(forKey: "pref.lowBattery")
+        charging = d.bool(forKey: "pref.charging")
+        hud = d.bool(forKey: "pref.hud")
+        privacy = d.bool(forKey: "pref.privacy")
+        autoUpdate = d.bool(forKey: "pref.autoUpdate")
+        hoverDelay = d.double(forKey: "pref.hoverDelay")
+        typingGuard = d.double(forKey: "pref.typingGuard")
+    }
+}
+
+// MARK: - Volume & luminosité (remplace le HUD de macOS)
+
+enum Volume {
+    private static func address(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioDevicePropertyScopeOutput,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func settable(_ dev: AudioDeviceID, _ sel: AudioObjectPropertySelector) -> Bool {
+        var a = address(sel)
+        var ok: DarwinBoolean = false
+        return AudioObjectHasProperty(dev, &a) && AudioObjectIsPropertySettable(dev, &a, &ok) == noErr && ok.boolValue
+    }
+
+    /// Volume réglable par logiciel ? (sinon HDMI & co → on laisse macOS gérer)
+    static var controllable: Bool {
+        guard let dev = defaultOutputDevice() else { return false }
+        return settable(dev, kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+    }
+
+    static var level: Float {
+        guard let dev = defaultOutputDevice() else { return 0 }
+        var a = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+        var v = Float32(0)
+        var size = UInt32(MemoryLayout<Float32>.size)
+        AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &v)
+        return v
+    }
+
+    static var muted: Bool {
+        guard let dev = defaultOutputDevice() else { return false }
+        var a = address(kAudioDevicePropertyMute)
+        guard AudioObjectHasProperty(dev, &a) else { return false }
+        var m = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &m)
+        return m != 0
+    }
+
+    static func set(level: Float) {
+        guard let dev = defaultOutputDevice() else { return }
+        var a = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+        var v = Float32(min(max(level, 0), 1))
+        AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
+    }
+
+    static func set(muted: Bool) {
+        guard let dev = defaultOutputDevice(), settable(dev, kAudioDevicePropertyMute) else { return }
+        var a = address(kAudioDevicePropertyMute)
+        var m = UInt32(muted ? 1 : 0)
+        AudioObjectSetPropertyData(dev, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &m)
+    }
+}
+
+/// Luminosité de l'écran intégré (framework privé DisplayServices, comme le fait macOS)
+enum Brightness {
+    private typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private static let lib = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY)
+    private static let getFn: GetFn? = lib.flatMap { dlsym($0, "DisplayServicesGetBrightness") }
+        .map { unsafeBitCast($0, to: GetFn.self) }
+    private static let setFn: SetFn? = lib.flatMap { dlsym($0, "DisplayServicesSetBrightness") }
+        .map { unsafeBitCast($0, to: SetFn.self) }
+
+    /// Écran intégré allumé (nil si capot fermé)
+    private static var builtIn: CGDirectDisplayID? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var n: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &ids, &n) == .success else { return nil }
+        return ids.prefix(Int(n)).first { CGDisplayIsBuiltin($0) != 0 && CGDisplayIsAsleep($0) == 0 }
+    }
+
+    static var level: Float? {
+        guard let getFn, let d = builtIn else { return nil }
+        var v: Float = 0
+        return getFn(d, &v) == 0 ? v : nil
+    }
+
+    static func set(_ v: Float) {
+        guard let setFn, let d = builtIn else { return }
+        _ = setFn(d, min(max(v, 0), 1))
+    }
+}
+
+enum MediaKey { case volumeUp, volumeDown, mute, brightnessUp, brightnessDown }
+
+/// Intercepte les touches son / luminosité avant macOS → son HUD ne s'affiche plus.
+/// Nécessite l'autorisation Accessibilité (déjà demandée pour les notifications).
+final class MediaKeyTap {
+    /// Renvoie true si la touche est gérée : elle est alors avalée
+    var handler: ((MediaKey, _ down: Bool, _ flags: NSEvent.ModifierFlags) -> Bool)?
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    var running: Bool { tap != nil }
+
+    func start() {
+        guard tap == nil, AXIsProcessTrusted() else { return }
+        let mask = CGEventMask(1 << 14)                        // NX_SYSDEFINED (touches média)
+            | CGEventMask(1 << CGEventType.keyDown.rawValue)
+            | CGEventMask(1 << CGEventType.keyUp.rawValue)
+        let ref = Unmanaged.passUnretained(self).toOpaque()
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                        eventsOfInterest: mask, callback: { _, type, event, refcon in
+            guard let refcon else { return Unmanaged.passUnretained(event) }
+            return Unmanaged<MediaKeyTap>.fromOpaque(refcon).takeUnretainedValue().handle(type, event)
+        }, userInfo: ref) else { return }
+        tap = t
+        source = CFMachPortCreateRunLoopSource(nil, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+    }
+
+    func stop() {
+        guard let t = tap else { return }
+        CGEvent.tapEnable(tap: t, enable: false)
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        CFMachPortInvalidate(t)
+        tap = nil
+        source = nil
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return pass
+        }
+        let key: MediaKey
+        let down: Bool
+        var flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+        if type.rawValue == 14 {
+            guard let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return pass }
+            let code = (ns.data1 & 0xFFFF0000) >> 16
+            down = ((ns.data1 & 0xFF00) >> 8) == 0x0A
+            flags = ns.modifierFlags
+            switch code {
+            case 0: key = .volumeUp          // NX_KEYTYPE_SOUND_UP
+            case 1: key = .volumeDown        // NX_KEYTYPE_SOUND_DOWN
+            case 7: key = .mute              // NX_KEYTYPE_MUTE
+            case 2: key = .brightnessUp      // NX_KEYTYPE_BRIGHTNESS_UP
+            case 3: key = .brightnessDown    // NX_KEYTYPE_BRIGHTNESS_DOWN
+            default: return pass
+            }
+        } else {
+            // Certains claviers envoient la luminosité comme des touches normales
+            switch event.getIntegerValueField(.keyboardEventKeycode) {
+            case 144: key = .brightnessUp
+            case 145: key = .brightnessDown
+            default: return pass
+            }
+            down = type == .keyDown
+        }
+        guard let handler, handler(key, down, flags) else { return pass }
+        return nil
+    }
+}
+
+struct HUDState: Equatable {
+    enum Kind { case volume, brightness }
+    var kind: Kind
+    var value: Float
+    var muted = false
+}
+
+// MARK: - Micro & caméra
+
+struct PrivacyState: Equatable {
+    var mic = false
+    var camera = false
+    var apps: [URL] = []              // applis qui utilisent le micro (macOS 14+)
+    var active: Bool { mic || camera }
+
+    var appNames: [String] {
+        apps.map { FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: "") }
+    }
+}
+
+private func cmioAddress(_ sel: Int) -> CMIOObjectPropertyAddress {
+    CMIOObjectPropertyAddress(mSelector: CMIOObjectPropertySelector(sel),
+                              mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                              mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+}
+
+private func audioAddress(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                               mElement: kAudioObjectPropertyElementMain)
+}
+
+/// Écoute (sans sonder) quand le micro ou la caméra s'allument
+final class PrivacyMonitor {
+    var onChange: ((PrivacyState) -> Void)?
+    var enabled = true { didSet { refresh() } }
+    private(set) var state = PrivacyState()
+    private var inputDev: AudioDeviceID?
+    private var inputListener: AudioObjectPropertyListenerBlock?
+    private var cameras: Set<CMIOObjectID> = []
+    private var pending: DispatchWorkItem?
+
+    func start() {
+        var a = audioAddress(kAudioHardwarePropertyDefaultInputDevice)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, .main) { [weak self] _, _ in
+            self?.watchInput()
+            self?.scheduleRefresh()
+        }
+        var c = cmioAddress(kCMIOHardwarePropertyDevices)
+        CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &c, .main) { [weak self] _, _ in
+            self?.watchCameras()
+            self?.scheduleRefresh()
+        }
+        watchInput()
+        watchCameras()
+        refresh()
+    }
+
+    /// Plusieurs événements arrivent d'un coup → un seul calcul
+    func scheduleRefresh() {
+        pending?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.refresh() }
+        pending = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+    }
+
+    func refresh() {
+        var s = PrivacyState()
+        if enabled {
+            s.mic = inputDev.map(Self.deviceRunning) ?? false
+            s.camera = Self.cameraDevices().contains(where: Self.cameraRunning)
+            if s.mic, #available(macOS 14.0, *) { s.apps = Self.micApps() }
+        }
+        guard s != state else { return }
+        state = s
+        onChange?(s)
+    }
+
+    private func watchInput() {
+        var dev = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var a = audioAddress(kAudioHardwarePropertyDefaultInputDevice)
+        let found = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &dev) == noErr
+            && dev != 0
+        let newDev: AudioDeviceID? = found ? dev : nil
+        guard newDev != inputDev else { return }
+
+        var r = audioAddress(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        if let old = inputDev, let l = inputListener {
+            AudioObjectRemovePropertyListenerBlock(old, &r, .main, l)
+        }
+        inputDev = newDev
+        inputListener = nil
+        guard let newDev else { return }
+        let l: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRefresh() }
+        if AudioObjectAddPropertyListenerBlock(newDev, &r, .main, l) == noErr { inputListener = l }
+    }
+
+    private func watchCameras() {
+        for cam in Self.cameraDevices() where !cameras.contains(cam) {
+            var a = cmioAddress(kCMIODevicePropertyDeviceIsRunningSomewhere)
+            let ok = CMIOObjectAddPropertyListenerBlock(cam, &a, .main) { [weak self] _, _ in
+                self?.scheduleRefresh()
+            }
+            if ok == noErr { cameras.insert(cam) }
+        }
+    }
+
+    private static func deviceRunning(_ dev: AudioDeviceID) -> Bool {
+        var a = audioAddress(kAudioDevicePropertyDeviceIsRunningSomewhere)
+        var v = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &v) == noErr && v != 0
+    }
+
+    private static func cameraDevices() -> [CMIOObjectID] {
+        let sys = CMIOObjectID(kCMIOObjectSystemObject)
+        var a = cmioAddress(kCMIOHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard CMIOObjectGetPropertyDataSize(sys, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [CMIOObjectID](repeating: 0, count: Int(size) / MemoryLayout<CMIOObjectID>.size)
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyData(sys, &a, 0, nil, size, &used, &ids) == noErr else { return [] }
+        return ids
+    }
+
+    private static func cameraRunning(_ id: CMIOObjectID) -> Bool {
+        var a = cmioAddress(kCMIODevicePropertyDeviceIsRunningSomewhere)
+        var v = UInt32(0)
+        var used: UInt32 = 0
+        return CMIOObjectGetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &used, &v) == noErr
+            && v != 0
+    }
+
+    @available(macOS 14.0, *)
+    private static func micApps() -> [URL] {
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        var a = audioAddress(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(sys, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var list = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(sys, &a, 0, nil, &size, &list) == noErr else { return [] }
+
+        var urls: [URL] = []
+        for p in list {
+            var ra = audioAddress(kAudioProcessPropertyIsRunningInput)
+            var running = UInt32(0)
+            var rs = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(p, &ra, 0, nil, &rs, &running) == noErr, running != 0 else { continue }
+            var pa = audioAddress(kAudioProcessPropertyPID)
+            var pid = pid_t(0)
+            var ps = UInt32(MemoryLayout<pid_t>.size)
+            guard AudioObjectGetPropertyData(p, &pa, 0, nil, &ps, &pid) == noErr, pid != getpid(),
+                  let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { continue }
+            let app = outerApp(url)
+            if !urls.contains(app) { urls.append(app) }
+        }
+        return urls
+    }
+
+    /// "Chrome.app/Contents/Frameworks/…/Helper.app" → "Chrome.app"
+    private static func outerApp(_ url: URL) -> URL {
+        let comps = url.pathComponents
+        guard let i = comps.firstIndex(where: { $0.hasSuffix(".app") }) else { return url }
+        return URL(fileURLWithPath: NSString.path(withComponents: Array(comps[...i])))
+    }
+}
+
+// MARK: - Mises à jour (GitHub Releases)
+
+final class Updater: ObservableObject {
+    static let shared = Updater()
+    static let repo = "Andre27aj/NotchIsland"
+
+    enum Status: Equatable { case idle, checking, upToDate, available(String), downloading, failed(String) }
+    @Published var status: Status = .idle
+    var onAvailable: ((String) -> Void)?
+    private var downloadURL: URL?
+
+    var current: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
+
+    func check(silent: Bool) {
+        guard status != .checking, status != .downloading,
+              let api = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest") else { return }
+        status = .checking
+        var req = URLRequest(url: api)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("NotchIsland-Updater", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = json["tag_name"] as? String,
+                      let assets = json["assets"] as? [[String: Any]],
+                      let asset = assets.first(where: { ($0["name"] as? String) == "NotchIsland.zip" }),
+                      let link = asset["browser_download_url"] as? String,
+                      let url = URL(string: link), url.host == "github.com" else {
+                    self.status = silent ? .idle : .failed("GitHub injoignable")
+                    return
+                }
+                let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                if Self.isNewer(version, than: self.current) {
+                    self.downloadURL = url
+                    self.status = .available(version)
+                    self.onAvailable?(version)
+                } else {
+                    self.status = .upToDate
+                }
+            }
+        }.resume()
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }
+        let y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    /// Télécharge, vérifie, remplace l'appli puis la relance
+    func install() {
+        guard case .available = status, let url = downloadURL else { return }
+        let dest = Bundle.main.bundleURL
+        guard dest.pathExtension == "app",
+              FileManager.default.isWritableFile(atPath: dest.deletingLastPathComponent().path) else {
+            status = .failed("Dossier de l'appli non modifiable")
+            return
+        }
+        status = .downloading
+        URLSession.shared.downloadTask(with: url) { [weak self] tmp, _, _ in
+            let result = tmp.flatMap { Self.unpack($0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let newApp = result else { self.status = .failed("Téléchargement invalide"); return }
+                self.relaunch(replacing: dest, with: newApp)
+            }
+        }.resume()
+    }
+
+    private static func unpack(_ zip: URL) -> URL? {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("NotchIslandUpdate-\(UUID().uuidString)")
+        guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return nil }
+        let archive = dir.appendingPathComponent("NotchIsland.zip")
+        guard (try? fm.moveItem(at: zip, to: archive)) != nil,
+              run("/usr/bin/ditto", ["-x", "-k", archive.path, dir.path]) else { return nil }
+        let app = dir.appendingPathComponent("NotchIsland.app")
+        // Même appli (identifiant) et signature intacte
+        guard Bundle(url: app)?.bundleIdentifier == Bundle.main.bundleIdentifier,
+              run("/usr/bin/codesign", ["--verify", "--deep", app.path]) else { return nil }
+        return app
+    }
+
+    @discardableResult
+    private static func run(_ tool: String, _ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
+    private func relaunch(replacing dest: URL, with newApp: URL) {
+        // Attend la fin de ce processus, remplace l'appli (avec retour arrière si échec) et la relance
+        let script = """
+        while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+        mv "$2" "$4" || exit 1
+        if ditto "$3" "$2"; then rm -rf "$4"; else rm -rf "$2"; mv "$4" "$2"; fi
+        xattr -cr "$2" 2>/dev/null
+        open "$2"
+        """
+        let backup = newApp.deletingLastPathComponent().appendingPathComponent("NotchIsland-old.app")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script, "sh", "\(getpid())", dest.path, newApp.path, backup.path]
+        do {
+            try p.run()
+            NSApp.terminate(nil)
+        } catch {
+            status = .failed("Installation impossible")
+        }
+    }
+}
+
 // MARK: - Modèle
 
 enum Banner: Equatable {
     case airpods(AirPodsInfo)
     case notification(NotifInfo)
     case lowBattery(Int)
+    case charging(level: Int, minutes: Int?)
+    case privacy(PrivacyState)
+    case update(String)
 }
 
 final class NotchModel: ObservableObject {
@@ -665,17 +1157,29 @@ final class NotchModel: ObservableObject {
     @Published var shelf: [URL] = []
     @Published var dropTargeted = false
     @Published var externalDrag = false
-    @Published var chargingFlash = false
+    @Published var hud: HUDState?
+    @Published var privacy = PrivacyState()
+    @Published var updateVersion: String?
 
     let wing: CGFloat = 40
     let audio = AudioMonitor()
+    private var hudWork: DispatchWorkItem?
 
     init() {
         audio.onActiveChange = { [weak self] a in self?.audioActive = a }
     }
 
+    func showHUD(_ h: HUDState) {
+        guard !expanded else { return }
+        hud = h
+        hudWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.hud = nil }
+        hudWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: w)
+    }
+
     var isActive: Bool { audioActive || track?.isPlaying == true }
-    var showWings: Bool { chargingFlash || isActive || !shelf.isEmpty }
+    var showWings: Bool { isActive || !shelf.isEmpty || privacy.active }
     var showShelf: Bool { !shelf.isEmpty || dropTargeted || externalDrag }
 
     var collapsedSize: CGSize {
@@ -688,15 +1192,17 @@ final class NotchModel: ObservableObject {
     var expandedSize: CGSize { CGSize(width: expandedWidth, height: baseHeight + (showShelf ? 70 : 0)) }
     var maxExpandedSize: CGSize { CGSize(width: expandedWidth, height: baseHeight + 70) }
     var bannerSize: CGSize { CGSize(width: expandedWidth - 40, height: notch.height + 66) }
+    var hudSize: CGSize { CGSize(width: max(notch.width + 120, 300), height: notch.height + 34) }
 
     var size: CGSize {
         if expanded { return expandedSize }
+        if hud != nil { return hudSize }
         if banner != nil { return bannerSize }
         return collapsedSize
     }
 
     func refreshMedia() {
-        let t = Media.current()
+        let t = Prefs.shared.music ? Media.current() : nil
         if t != track { track = t }
         updateArtwork(t)
     }
@@ -705,7 +1211,14 @@ final class NotchModel: ObservableObject {
 
     func refreshBattery() {
         let b = readBattery()
-        if let b, let old = battery, b.charging, !old.charging { flashCharging() }
+        if let b, b.charging {
+            if let old = battery, !old.charging, Prefs.shared.charging {
+                showBanner(.charging(level: b.level, minutes: b.minutesToFull), duration: 4.5)
+            } else if case .charging? = banner {
+                // macOS vient de calculer le temps restant → on met la bannière à jour
+                banner = .charging(level: b.level, minutes: b.minutesToFull)
+            }
+        }
         if let b { checkLowBattery(b) }
         if b != battery { battery = b }
     }
@@ -713,17 +1226,13 @@ final class NotchModel: ObservableObject {
     /// Alerte à 20 % puis à 10 %, une seule fois par seuil (réarmée quand tu branches)
     private func checkLowBattery(_ b: Battery) {
         if b.charging { lastLowAlert = 101; return }
+        guard Prefs.shared.lowBattery else { return }
         for threshold in [10, 20] where b.level <= threshold && lastLowAlert > threshold {
             lastLowAlert = threshold
             showBanner(.lowBattery(b.level), duration: 5)
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             return
         }
-    }
-
-    private func flashCharging() {
-        chargingFlash = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.chargingFlash = false }
     }
 
     func toggleLaunchAtLogin() {
@@ -841,6 +1350,8 @@ struct NotchView: View {
                 NotchShape(radius: model.expanded ? 28 : 12).fill(Color.black)
                 if model.expanded {
                     ExpandedView(model: model).transition(.opacity)
+                } else if let h = model.hud {
+                    HUDView(hud: h, notchHeight: model.notch.height).transition(.opacity)
                 } else if let b = model.banner {
                     BannerView(banner: b, notchHeight: model.notch.height).transition(.opacity)
                 } else {
@@ -860,6 +1371,54 @@ struct NotchView: View {
         .animation(notchSpring, value: model.showWings)
         .animation(notchSpring, value: model.showShelf)
         .animation(notchSpring, value: model.banner)
+        .animation(notchSpring, value: model.hud != nil)
+    }
+}
+
+// Volume / luminosité : remplace le HUD de macOS
+struct HUDView: View {
+    let hud: HUDState
+    let notchHeight: CGFloat
+
+    private var shown: Float { hud.muted ? 0 : hud.value }
+
+    private var icon: String {
+        switch hud.kind {
+        case .brightness:
+            return hud.value < 0.5 ? "sun.min.fill" : "sun.max.fill"
+        case .volume:
+            if hud.muted || hud.value <= 0 { return "speaker.slash.fill" }
+            if hud.value < 0.34 { return "speaker.wave.1.fill" }
+            if hud.value < 0.67 { return "speaker.wave.2.fill" }
+            return "speaker.wave.3.fill"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: notchHeight)
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22)
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.18))
+                        Capsule().fill(Color.white).frame(width: g.size.width * CGFloat(shown))
+                    }
+                }
+                .frame(height: 6)
+                .animation(.easeOut(duration: 0.12), value: shown)
+                Text("\(Int((shown * 100).rounded()))")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.8))
+                    .frame(width: 26, alignment: .trailing)
+            }
+            .padding(.horizontal, 18)
+            .frame(maxHeight: .infinity)
+        }
     }
 }
 
@@ -876,6 +1435,9 @@ struct BannerView: View {
                 case .airpods(let a): AirPodsCard(info: a)
                 case .notification(let n): NotifCard(info: n)
                 case .lowBattery(let level): LowBatteryCard(level: level)
+                case .charging(let level, let minutes): ChargingCard(level: level, minutes: minutes)
+                case .privacy(let s): PrivacyCard(state: s)
+                case .update(let v): UpdateCard(version: v)
                 }
             }
             .padding(.horizontal, 18)
@@ -932,6 +1494,113 @@ struct LowBatteryCard: View {
         }
         .onAppear {
             withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) { pulse = true }
+        }
+    }
+}
+
+struct ChargingCard: View {
+    let level: Int
+    let minutes: Int?
+    @State private var fill = false
+    @State private var glow = false
+
+    private var subtitle: String {
+        if level >= 100 { return "Batterie pleine" }
+        guard let m = minutes else { return "Calcul du temps restant…" }
+        return m >= 60 ? "Pleine dans \(m / 60) h \(String(format: "%02d", m % 60))" : "Pleine dans \(m) min"
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(.green)
+                .shadow(color: .green.opacity(glow ? 0.9 : 0.2), radius: glow ? 12 : 3)
+                .scaleEffect(fill ? 1 : 0.4)
+                .frame(width: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("En charge").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(subtitle).font(.system(size: 11)).foregroundStyle(.gray)
+            }
+            Spacer(minLength: 0)
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.white.opacity(0.35), lineWidth: 1.5)
+                    .frame(width: 48, height: 24)
+                RoundedRectangle(cornerRadius: 3.5)
+                    .fill(Color.green)
+                    .frame(width: max(4, 42 * CGFloat(fill ? level : 0) / 100), height: 18)
+                    .padding(.leading, 3)
+            }
+            Text("\(level) %")
+                .font(.system(size: 18, weight: .bold, design: .rounded))
+                .foregroundStyle(.green)
+                .monospacedDigit()
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.6, dampingFraction: 0.7)) { fill = true }
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { glow = true }
+        }
+    }
+}
+
+struct PrivacyDots: View {
+    let state: PrivacyState
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if state.mic { Circle().fill(Color.orange).frame(width: 6, height: 6) }
+            if state.camera { Circle().fill(Color.green).frame(width: 6, height: 6) }
+        }
+    }
+}
+
+struct PrivacyCard: View {
+    let state: PrivacyState
+
+    private var title: String {
+        if state.mic && state.camera { return "Micro et caméra actifs" }
+        return state.camera ? "Caméra active" : "Micro actif"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let app = state.apps.first {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable()
+                } else {
+                    Image(systemName: state.camera ? "video.fill" : "mic.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(state.camera ? Color.green : Color.orange)
+                }
+            }
+            .frame(width: 34, height: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(state.apps.isEmpty ? "Utilisé par une application" : state.appNames.joined(separator: ", "))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.gray)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            PrivacyDots(state: state)
+        }
+    }
+}
+
+struct UpdateCard: View {
+    let version: String
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 28))
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Mise à jour \(version) disponible").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text("Ouvre le notch pour l'installer").font(.system(size: 11)).foregroundStyle(.gray)
+            }
+            Spacer(minLength: 0)
         }
     }
 }
@@ -1004,12 +1673,7 @@ struct CollapsedView: View {
     }
 
     @ViewBuilder private var left: some View {
-        if model.chargingFlash {
-            Image(systemName: "bolt.fill")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.green)
-                .frame(width: 20, height: 20)
-        } else if model.isActive {
+        if model.isActive {
             if let t = model.track, t.isPlaying {
                 Artwork(image: model.artwork, size: 20)
             } else {
@@ -1023,21 +1687,31 @@ struct CollapsedView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 20, height: 20)
+        } else if model.privacy.active {
+            if let app = model.privacy.apps.first {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
+                    .resizable()
+                    .frame(width: 18, height: 18)
+            } else {
+                Image(systemName: model.privacy.camera ? "video.fill" : "mic.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(model.privacy.camera ? Color.green : Color.orange)
+                    .frame(width: 20, height: 20)
+            }
         }
     }
 
     @ViewBuilder private var right: some View {
-        if model.chargingFlash, let b = model.battery {
-            Text("\(b.level)%")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.green)
-        } else if model.isActive {
-            Equalizer(audio: model.audio, playing: true,
-                      color: model.track?.isPlaying == true ? model.accent : .white)
-        } else if !model.shelf.isEmpty {
-            Text("\(model.shelf.count)")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
+        HStack(spacing: 6) {
+            if model.isActive {
+                Equalizer(audio: model.audio, playing: true,
+                          color: model.track?.isPlaying == true ? model.accent : .white)
+            } else if !model.shelf.isEmpty {
+                Text("\(model.shelf.count)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            if model.privacy.active { PrivacyDots(state: model.privacy) }
         }
     }
 }
@@ -1060,6 +1734,10 @@ struct ExpandedView: View {
             Spacer(minLength: 0)
         }
         .contextMenu {
+            Button("Réglages…") { SettingsWindow.show(model: model) }
+            if let v = model.updateVersion {
+                Button("Installer la mise à jour \(v)") { Updater.shared.install() }
+            }
             Button(model.launchAtLogin ? "✓ Lancer au démarrage" : "Lancer au démarrage") {
                 model.toggleLaunchAtLogin()
             }
@@ -1078,6 +1756,14 @@ struct HeaderRow: View {
                 Text(ctx.date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
             }
             Spacer()
+            if let v = model.updateVersion {
+                Button { Updater.shared.install() } label: {
+                    Label(v, systemImage: "arrow.down.circle.fill").foregroundStyle(.green)
+                }
+                .buttonStyle(.plain)
+                .help("Installer la mise à jour \(v)")
+            }
+            if model.privacy.active { PrivacyDots(state: model.privacy) }
             if let b = model.battery {
                 HStack(spacing: 4) {
                     Text("\(b.level)%")
@@ -1301,6 +1987,104 @@ func openApp(_ bundleID: String) {
     }
 }
 
+// MARK: - Fenêtre de réglages
+
+struct SettingsView: View {
+    @ObservedObject var prefs: Prefs
+    @ObservedObject var model: NotchModel
+    @ObservedObject var updater: Updater
+
+    var body: some View {
+        Form {
+            Section("Modules") {
+                Toggle("Musique (Spotify, Musique)", isOn: $prefs.music)
+                Toggle("Notifications", isOn: $prefs.notifications)
+                Toggle("AirPods et casques", isOn: $prefs.airpods)
+                Toggle("Alerte batterie faible", isOn: $prefs.lowBattery)
+                Toggle("Animation de charge", isOn: $prefs.charging)
+                Toggle("Indicateur micro et caméra", isOn: $prefs.privacy)
+                Toggle("Volume et luminosité dans le notch", isOn: $prefs.hud)
+                if (prefs.hud || prefs.notifications) && !AXIsProcessTrusted() {
+                    Text("Autorise NotchIsland dans Réglages Système › Confidentialité › Accessibilité.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+            Section("Ouverture au survol") {
+                slider("Délai avant ouverture", value: $prefs.hoverDelay, range: 0...0.6, step: 0.05)
+                slider("Ignorer après une frappe", value: $prefs.typingGuard, range: 0...2, step: 0.1)
+            }
+            Section("Général") {
+                Toggle("Lancer au démarrage", isOn: Binding(get: { model.launchAtLogin },
+                                                            set: { _ in model.toggleLaunchAtLogin() }))
+            }
+            Section("Mises à jour") {
+                Toggle("Vérifier automatiquement", isOn: $prefs.autoUpdate)
+                HStack {
+                    Text("Version \(updater.current)").foregroundStyle(.secondary)
+                    Spacer()
+                    updateControls
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Quitter NotchIsland") { NSApp.terminate(nil) }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 460, height: 640)
+    }
+
+    @ViewBuilder private var updateControls: some View {
+        switch updater.status {
+        case .checking:
+            ProgressView().controlSize(.small)
+        case .downloading:
+            ProgressView().controlSize(.small)
+            Text("Téléchargement…").foregroundStyle(.secondary)
+        case .available(let v):
+            Button("Installer \(v)") { updater.install() }.buttonStyle(.borderedProminent)
+        case .upToDate:
+            Text("À jour").foregroundStyle(.green)
+            Button("Vérifier") { updater.check(silent: false) }
+        case .failed(let msg):
+            Text(msg).foregroundStyle(.red)
+            Button("Réessayer") { updater.check(silent: false) }
+        case .idle:
+            Button("Vérifier") { updater.check(silent: false) }
+        }
+    }
+
+    private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double) -> some View {
+        LabeledContent(title) {
+            HStack {
+                Slider(value: value, in: range, step: step).frame(width: 160)
+                Text(String(format: "%.2f s", value.wrappedValue).replacingOccurrences(of: ".", with: ","))
+                    .monospacedDigit()
+                    .frame(width: 52, alignment: .trailing)
+            }
+        }
+    }
+}
+
+enum SettingsWindow {
+    private static var window: NSWindow?
+
+    static func show(model: NotchModel) {
+        if window == nil {
+            let host = NSHostingController(rootView: SettingsView(prefs: .shared, model: model, updater: .shared))
+            let w = NSWindow(contentViewController: host)
+            w.title = "Réglages NotchIsland"
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            w.center()
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
 // MARK: - Fenêtre & app
 
 final class NotchPanel: NSPanel {
@@ -1314,7 +2098,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var monitors: [Any] = []
     var timers: [Timer] = []
     let notifs = NotificationWatcher()
+    let prefs = Prefs.shared
+    let mediaKeys = MediaKeyTap()
+    let privacyMonitor = PrivacyMonitor()
+    var bag: Set<AnyCancellable> = []
     var lastBTName: String?
+
+    /// Double-clic sur l'appli alors qu'elle tourne déjà → réglages
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        SettingsWindow.show(model: model)
+        return false
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Une seule instance
@@ -1378,8 +2172,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addTimer(15, tolerance: 5, #selector(tickMediaSafety))
 
         // Notifications Discord / iMessage / etc.
-        notifs.onNotification = { [weak self] n in self?.model.showBanner(.notification(n), duration: 4.5) }
+        notifs.onNotification = { [weak self] n in
+            guard let self, self.prefs.notifications else { return }
+            self.model.showBanner(.notification(n), duration: 4.5)
+        }
         notifs.start()
+
+        // Volume / luminosité : on avale les touches → plus de HUD macOS
+        mediaKeys.handler = { [weak self] key, down, flags in
+            self?.handleMediaKey(key, down: down, flags: flags) ?? false
+        }
+        prefs.$hud.sink { [weak self] on in
+            if on { self?.mediaKeys.start() } else { self?.mediaKeys.stop() }
+        }.store(in: &bag)
+
+        // Micro / caméra
+        privacyMonitor.onChange = { [weak self] s in
+            guard let self else { return }
+            let wasActive = self.model.privacy
+            self.model.privacy = s
+            if (s.mic && !wasActive.mic) || (s.camera && !wasActive.camera) {
+                self.model.showBanner(.privacy(s), duration: 3.5)
+            }
+        }
+        privacyMonitor.enabled = prefs.privacy
+        privacyMonitor.start()
+        prefs.$privacy.dropFirst().sink { [weak self] on in self?.privacyMonitor.enabled = on }.store(in: &bag)
+
+        // Musique désactivée / réactivée
+        prefs.$music.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.model.refreshMedia() }
+        }.store(in: &bag)
+
+        // Mises à jour : au démarrage puis toutes les 6 h
+        Updater.shared.onAvailable = { [weak self] v in
+            guard let self else { return }
+            self.model.updateVersion = v
+            let key = "update.notified"
+            if UserDefaults.standard.string(forKey: key) != v {
+                UserDefaults.standard.set(v, forKey: key)
+                self.model.showBanner(.update(v), duration: 5)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkUpdates() }
+        addTimer(6 * 3600, tolerance: 600, #selector(checkUpdates))
 
         // AirPods : on écoute les changements de sortie audio (zéro sondage)
         lastBTName = Bluetooth.outputName()
@@ -1397,7 +2233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func outputChanged() {
         let name = Bluetooth.outputName()
         defer { lastBTName = name }
-        guard let name, name != lastBTName else { return }
+        guard prefs.airpods, let name, name != lastBTName else { return }
 
         // Animation tout de suite, batteries dès que macOS les connaît
         model.showBanner(.airpods(AirPodsInfo(name: name)), duration: 5)
@@ -1424,6 +2260,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func tickMediaSafety() {
         if Player.spotify.isRunning || Player.music.isRunning || model.track != nil { model.refreshMedia() }
+        // L'Accessibilité vient peut-être d'être accordée
+        if prefs.hud, !mediaKeys.running { mediaKeys.start() }
+    }
+
+    @objc func checkUpdates() {
+        guard prefs.autoUpdate else { return }
+        Updater.shared.check(silent: true)
+    }
+
+    // MARK: Touches volume / luminosité
+
+    private func handleMediaKey(_ key: MediaKey, down: Bool, flags: NSEvent.ModifierFlags) -> Bool {
+        // Pas de notch visible → on laisse macOS afficher son HUD
+        guard prefs.hud, screen != nil else { return false }
+        // ⌥ + touche = ouvrir les Réglages Son / Moniteurs : on laisse faire macOS
+        if flags.contains(.option), !flags.contains(.shift) { return false }
+        let step: Float = flags.contains([.option, .shift]) ? 1 / 64 : 1 / 16
+
+        func stepped(_ v: Float, _ dir: Float) -> Float {
+            min(max(((v / step).rounded() + dir) * step, 0), 1)
+        }
+
+        switch key {
+        case .volumeUp, .volumeDown, .mute:
+            guard Volume.controllable else { return false }
+            guard down else { return true }
+            var level = Volume.level
+            var muted = Volume.muted
+            switch key {
+            case .mute:
+                muted.toggle()
+            case .volumeUp:
+                level = stepped(level, 1)
+                muted = false
+                Volume.set(level: level)
+            default:
+                level = stepped(level, -1)
+                muted = level <= 0
+                Volume.set(level: level)
+            }
+            Volume.set(muted: muted)
+            model.showHUD(HUDState(kind: .volume, value: level, muted: muted))
+        case .brightnessUp, .brightnessDown:
+            guard let cur = Brightness.level else { return false }
+            guard down else { return true }
+            let v = stepped(cur, key == .brightnessUp ? 1 : -1)
+            Brightness.set(v)
+            model.showHUD(HUDState(kind: .brightness, value: v))
+        }
+        return true
     }
 
     @objc func didWake() {
@@ -1471,7 +2357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Pendant la frappe, un frôlement du trackpad ne doit pas ouvrir le notch
     private var isTyping: Bool {
-        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 0.8
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < prefs.typingGuard
     }
 
     private var hoverWork: DispatchWorkItem?
@@ -1483,7 +2369,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setExpanded(_ inside: Bool) {
         model.expanded = inside
-        if inside { model.banner = nil }
+        if inside {
+            model.banner = nil
+            model.hud = nil
+        }
         panel.ignoresMouseEvents = !inside
         if inside {
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
@@ -1542,7 +2431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.setExpanded(true)
         }
         hoverWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(prefs.hoverDelay, 0.01), execute: w)
     }
 }
 

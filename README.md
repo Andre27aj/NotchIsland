@@ -33,8 +33,12 @@ Music, AirPods, notifications and battery, right where your eyes already are.
 | 🎨 **Adaptive colors** | The waveform and progress bar take the dominant color of the album cover. |
 | 🎧 **AirPods** | Connect your AirPods and the notch pops open with left / right / case battery rings. |
 | 💬 **Notifications** | Discord, iMessage and every other app show up briefly inside the notch. |
-| 🔋 **Battery** | Charging animation when you plug in, and a red alert at 20 % and 10 %. |
+| 🔆 **Volume & brightness** | Replaces the macOS HUD with a slim bar in the notch. ⇧⌥ + key for fine steps. |
+| 🎙 **Mic & camera** | Orange / green dots in the notch, with the app that is listening. |
+| 🔋 **Battery** | Charging animation with time until full, and a red alert at 20 % and 10 %. |
 | 📁 **File shelf** | Drop files on the notch, drag them back out anywhere, or AirDrop them in one click. |
+| ⚙️ **Settings** | Turn every module on or off, tune the hover delay. |
+| 🔄 **Auto-updates** | Checks GitHub Releases and installs new versions in one click. |
 | 🚀 **Launch at login** | Starts with your Mac. No Dock icon, no clutter. |
 
 ### Built to sip, not gulp 🔋
@@ -82,7 +86,7 @@ macOS asks for a few permissions the first time. Each one unlocks a feature, and
 |---|---|
 | **Automation → Spotify / Music** | Read the current track and control playback |
 | **System audio recording** | Measure the sound level to animate the waveform (nothing is recorded) |
-| **Accessibility** | Read incoming notifications to show them in the notch |
+| **Accessibility** | Read incoming notifications, and catch the volume / brightness keys to replace the macOS HUD |
 
 You can refuse any of them; the related feature is simply disabled.
 
@@ -90,8 +94,9 @@ You can refuse any of them; the related feature is simply disabled.
 
 ## 🖱 Usage
 
-- **Hover** the notch → it expands.
-- **Right-click** the expanded notch → *Launch at login* / *Quit*.
+- **Hover** the notch → it expands (ignored while you type, so a brushed trackpad won't open it).
+- **Right-click** the expanded notch → *Settings…* / *Launch at login* / *Quit*.
+- **Open the app again** while it runs → Settings.
 - **Drag files** onto the notch → they go to the shelf. Double-click to open, drag out to move, ⇪ to AirDrop.
 - **Click the artwork** → opens the music app.
 
@@ -101,7 +106,7 @@ You can refuse any of them; the related feature is simply disabled.
 
 - macOS **13 Ventura** or later (live audio waveform needs **14.2+**)
 - Apple Silicon or Intel
-- Best on a MacBook with a notch. On other screens a virtual notch sits under the menu bar.
+- A MacBook with a notch. The island hides itself when no notched screen is active (e.g. lid closed on an external display).
 
 ---
 
@@ -115,6 +120,7 @@ cd NotchIsland
 ```
 
 No Xcode project needed: it's a single SwiftUI file (`Sources/main.swift`) compiled with `swiftc`.
+With an Apple Developer ID you can sign and notarize: `SIGN_ID="Developer ID Application: …" NOTARY_PROFILE=<profile> ./build.sh`.
 The icon is drawn in code (`Sources/icon.swift`).
 
 ## Uninstall
@@ -126,7 +132,7 @@ The icon is drawn in code (`Sources/icon.swift`).
 
 ## 🗺 Roadmap
 
-- [ ] Volume & brightness HUD in the notch
+- [x] Volume & brightness HUD in the notch
 - [ ] Scroll on the notch to change volume
 - [ ] Calendar: next event
 - [ ] Timer / Pomodoro in the notch wings

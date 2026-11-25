@@ -2,6 +2,11 @@
 # Build NotchIsland.app (universal arm64 + x86_64)
 #   ./build.sh            → build/NotchIsland.app + build/NotchIsland.zip
 #   ./build.sh --install  → same, then installs to /Applications and launches
+#
+# Optional signing (otherwise ad-hoc):
+#   SIGN_ID="Developer ID Application: Name (TEAMID)"  → hardened runtime + entitlements
+#   NOTARY_PROFILE=<keychain profile>                  → notarize + staple
+#     (create it once: xcrun notarytool store-credentials <profile> --apple-id … --team-id …)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -30,8 +35,23 @@ done
 lipo -create "$OUT/NotchIsland-arm64" "$OUT/NotchIsland-x86_64" -output "$APP/Contents/MacOS/NotchIsland"
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-codesign --force --deep --sign - "$APP"
+if [[ -n "${SIGN_ID:-}" ]]; then
+  echo "🔏 Signing with $SIGN_ID…"
+  codesign --force --deep --options runtime --timestamp \
+    --entitlements Resources/NotchIsland.entitlements --sign "$SIGN_ID" "$APP"
+else
+  codesign --force --deep --sign - "$APP"
+fi
 (cd "$OUT" && ditto -c -k --keepParent NotchIsland.app NotchIsland.zip)
+
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  [[ -n "${SIGN_ID:-}" ]] || { echo "❌ NOTARY_PROFILE needs SIGN_ID"; exit 1; }
+  echo "📮 Notarizing…"
+  xcrun notarytool submit "$OUT/NotchIsland.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP"
+  rm "$OUT/NotchIsland.zip"
+  (cd "$OUT" && ditto -c -k --keepParent NotchIsland.app NotchIsland.zip)
+fi
 echo "✅ Built $APP"
 
 if [[ "${1:-}" == "--install" ]]; then
