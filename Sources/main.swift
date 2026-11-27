@@ -29,16 +29,19 @@ enum LoginItem {
     }
 }
 
-// MARK: - Lecteurs (Spotify / Musique)
+// MARK: - Lecteurs (Spotify / Musique / Héon, le navigateur)
 
 enum Player: String {
     case spotify = "Spotify"
     case music = "Music"
+    case heon = "Héon"
+    static let all: [Player] = [.spotify, .music, .heon]
 
     var bundleID: String {
         switch self {
         case .spotify: return "com.spotify.client"
         case .music: return "com.apple.Music"
+        case .heon: return "com.andre.arco"
         }
     }
 
@@ -47,6 +50,7 @@ enum Player: String {
         switch self {
         case .spotify: return "com.spotify.client.PlaybackStateChanged"
         case .music: return "com.apple.Music.playerInfo"
+        case .heon: return "com.andre.arco.playerInfo"
         }
     }
 
@@ -54,6 +58,7 @@ enum Player: String {
         switch self {
         case .spotify: return Color(red: 0.12, green: 0.84, blue: 0.38)
         case .music: return Color(red: 0.98, green: 0.24, blue: 0.40)
+        case .heon: return Color(red: 0.55, green: 0.49, blue: 0.96)
         }
     }
 
@@ -91,7 +96,7 @@ enum Media {
 
     static func current() -> Track? {
         var paused: Track?
-        for p in [Player.spotify, .music] where p.isRunning {
+        for p in Player.all where p.isRunning {
             guard let t = fetch(p) else { continue }
             if t.isPlaying { return t }
             if paused == nil { paused = t }
@@ -105,8 +110,15 @@ enum Media {
 
     private static func fetch(_ p: Player) -> Track? {
         let art = p == .spotify ? "(artwork url of current track)" : "\"\""
-        let src = """
-        tell application "\(p.rawValue)"
+        // Héon : vidéo ou musique d'un onglet (pas de durée ni de position)
+        let src = p == .heon ? """
+        tell application id "\(p.bundleID)"
+            set s to player state
+            if s is "stopped" then return ""
+            return (now playing title) & "||" & (now playing artist) & "||" & (now playing artwork) & "||" & s & "||0||0"
+        end tell
+        """ : """
+        tell application id "\(p.bundleID)"
             if player state is stopped then return ""
             return (name of current track) & "||" & (artist of current track) & "||" & \(art) & "||" & (player state as string) & "||" & ((duration of current track) as string) & "||" & ((player position) as string)
         end tell
@@ -132,10 +144,11 @@ enum Media {
     }
 
     static func command(_ cmd: String, _ p: Player) {
-        run("tell application \"\(p.rawValue)\" to \(cmd)")
+        run("tell application id \"\(p.bundleID)\" to \(cmd)")
     }
 
     static func seek(_ p: Player, to seconds: Double) {
+        guard p != .heon else { return }   // Héon ne donne pas de position
         command("set player position to \(String(format: "%.2f", seconds))", p)
     }
 }
@@ -621,6 +634,7 @@ final class Prefs: ObservableObject {
     @Published var hud: Bool { didSet { Self.d.set(hud, forKey: "pref.hud") } }
     @Published var privacy: Bool { didSet { Self.d.set(privacy, forKey: "pref.privacy") } }
     @Published var autoUpdate: Bool { didSet { Self.d.set(autoUpdate, forKey: "pref.autoUpdate") } }
+    @Published var downloads: Bool { didSet { Self.d.set(downloads, forKey: "pref.downloads") } }
     /// Temps de survol avant l'ouverture (s)
     @Published var hoverDelay: Double { didSet { Self.d.set(hoverDelay, forKey: "pref.hoverDelay") } }
     /// Le survol est ignoré pendant ce temps après une frappe (s)
@@ -630,7 +644,7 @@ final class Prefs: ObservableObject {
         let d = Self.d
         d.register(defaults: [
             "pref.music": true, "pref.notifications": true, "pref.airpods": true, "pref.lowBattery": true,
-            "pref.charging": true, "pref.hud": true, "pref.privacy": true, "pref.autoUpdate": true,
+            "pref.charging": true, "pref.hud": true, "pref.privacy": true, "pref.autoUpdate": true, "pref.downloads": true,
             "pref.hoverDelay": 0.15, "pref.typingGuard": 0.8,
         ])
         music = d.bool(forKey: "pref.music")
@@ -638,6 +652,7 @@ final class Prefs: ObservableObject {
         airpods = d.bool(forKey: "pref.airpods")
         lowBattery = d.bool(forKey: "pref.lowBattery")
         charging = d.bool(forKey: "pref.charging")
+        downloads = d.bool(forKey: "pref.downloads")
         hud = d.bool(forKey: "pref.hud")
         privacy = d.bool(forKey: "pref.privacy")
         autoUpdate = d.bool(forKey: "pref.autoUpdate")
@@ -1100,6 +1115,7 @@ enum Banner: Equatable {
     case charging(level: Int, minutes: Int?)
     case privacy(PrivacyState)
     case update(String)
+    case download(String)
 }
 
 final class NotchModel: ObservableObject {
@@ -1438,6 +1454,7 @@ struct BannerView: View {
                 case .charging(let level, let minutes): ChargingCard(level: level, minutes: minutes)
                 case .privacy(let s): PrivacyCard(state: s)
                 case .update(let v): UpdateCard(version: v)
+                case .download(let name): DownloadCard(name: name)
                 }
             }
             .padding(.horizontal, 18)
@@ -1584,6 +1601,22 @@ struct PrivacyCard: View {
             }
             Spacer(minLength: 0)
             PrivacyDots(state: state)
+        }
+    }
+}
+
+struct DownloadCard: View {
+    let name: String
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Téléchargement terminé").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(name).font(.system(size: 11)).foregroundStyle(.gray).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
         }
     }
 }
@@ -1997,7 +2030,8 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Modules") {
-                Toggle("Musique (Spotify, Musique)", isOn: $prefs.music)
+                Toggle("Musique (Spotify, Musique, Héon)", isOn: $prefs.music)
+                Toggle("Téléchargements terminés", isOn: $prefs.downloads)
                 Toggle("Notifications", isOn: $prefs.notifications)
                 Toggle("AirPods et casques", isOn: $prefs.airpods)
                 Toggle("Alerte batterie faible", isOn: $prefs.lowBattery)
@@ -2150,9 +2184,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Lecteurs : notifications push → zéro AppleScript en boucle
         let dnc = DistributedNotificationCenter.default()
-        for p in [Player.spotify, .music] {
+        for p in Player.all {
             dnc.addObserver(self, selector: #selector(playerChanged(_:)), name: Notification.Name(p.notification), object: nil)
         }
+        // Téléchargement terminé (Héon, Safari…) : petite bannière avec le nom du fichier
+        dnc.addObserver(self, selector: #selector(downloadFinished(_:)), name: Notification.Name("com.apple.DownloadFileFinished"), object: nil)
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(self, selector: #selector(playerChanged(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         ws.addObserver(self, selector: #selector(playerChanged(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
@@ -2258,8 +2294,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func tickAudio() { model.audio.tick() }
 
+    @objc func downloadFinished(_ n: Notification) {
+        guard prefs.downloads, let path = n.object as? String, !path.isEmpty else { return }
+        let name = (path as NSString).lastPathComponent
+        DispatchQueue.main.async { self.model.showBanner(.download(name), duration: 3.5) }
+    }
+
     @objc func tickMediaSafety() {
-        if Player.spotify.isRunning || Player.music.isRunning || model.track != nil { model.refreshMedia() }
+        if Player.all.contains(where: \.isRunning) || model.track != nil { model.refreshMedia() }
         // L'Accessibilité vient peut-être d'être accordée
         if prefs.hud, !mediaKeys.running { mediaKeys.start() }
     }
