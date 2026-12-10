@@ -28,10 +28,12 @@ Music, AirPods, notifications and battery, right where your eyes already are.
 
 | | |
 |---|---|
-| 🎵 **Now Playing** | Artwork, title, artist and controls for Spotify & Apple Music. Click or drag the progress bar to seek. |
+| 🎵 **Now Playing** | Artwork, title, artist and controls for Spotify, Apple Music and the Héon browser. Click or drag the progress bar to seek. |
 | 🌊 **Live waveform** | Little iPhone-style bars that follow the **real** audio level of your Mac (YouTube, Discord, games…). Silent = no animation. |
 | 🎨 **Adaptive colors** | The waveform and progress bar take the dominant color of the album cover. |
 | 🎧 **AirPods** | Connect your AirPods and the notch pops open with left / right / case battery rings. |
+| 📱 **iPhone Live Activities** | *New in 1.5 (macOS 27).* Live Activities from your iPhone (scores, deliveries, timers…) move into the notch, Dynamic Island style: score in the wings, big banner when it changes, team logos when Screen Recording is allowed. |
+| ⬇️ **Downloads** | *New in 1.5.* A short “Download finished” banner (Héon, Safari…), can be turned off. |
 | 💬 **Notifications** | Discord, iMessage and every other app show up briefly inside the notch. |
 | 🔆 **Volume & brightness** | Replaces the macOS HUD with a slim bar in the notch. ⇧⌥ + key for fine steps. |
 | 🎙 **Mic & camera** | Orange / green dots in the notch, with the app that is listening. |

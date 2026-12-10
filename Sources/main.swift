@@ -7,6 +7,7 @@ import CoreMediaIO
 import Combine
 import ServiceManagement
 import UniformTypeIdentifiers
+import ScreenCaptureKit
 
 // MARK: - Lancement au démarrage
 
@@ -288,6 +289,13 @@ func axString(_ el: AXUIElement, _ attr: String) -> String? { axValue(el, attr) 
 func axChildren(_ el: AXUIElement, _ attr: String = kAXChildrenAttribute) -> [AXUIElement] {
     (axValue(el, attr) as? [AXUIElement]) ?? []
 }
+/// Cadre à l'écran (coordonnées globales, origine en haut à gauche)
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    guard let pv = axValue(el, kAXPositionAttribute), let sv = axValue(el, kAXSizeAttribute) else { return nil }
+    var p = CGPoint.zero, sz = CGSize.zero
+    guard AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &sz) else { return nil }
+    return CGRect(origin: p, size: sz)
+}
 
 final class NotificationWatcher {
     var onNotification: ((NotifInfo) -> Void)?
@@ -409,6 +417,336 @@ final class NotificationWatcher {
         let body = texts.dropFirst().joined(separator: " ")
         let icon = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.icon
         return NotifInfo(app: app, title: title, body: body, icon: icon)
+    }
+}
+
+// MARK: - Live Activities de l'iPhone (lues via l'Accessibilité dans la barre des menus)
+
+struct LiveActivity: Equatable {
+    var key: String              // identifiant de la pastille dans la barre des menus
+    var app: String
+    var title: String
+    var subtitle: String
+    var timer: String?
+    var progress: Double?        // 0…1
+    var label: String?
+    var icon: NSImage?
+    /// Côtés gauche / droit de la pastille (ex. score de chaque équipe), comme les deux ailes de la Dynamic Island
+    var lead: String? = nil
+    var trail: String? = nil
+    /// Logos de chaque côté (ex. équipes), recopiés depuis la pastille si l'Enregistrement de l'écran est autorisé
+    var leadLogo: NSImage? = nil
+    var trailLogo: NSImage? = nil
+    var logoRects: [CGRect] = []
+    /// Ce qui compte pour réafficher la bannière (le minuteur qui défile n'en fait pas partie)
+    var content: String { [app, title, subtitle, label ?? "", lead ?? "", trail ?? ""].joined(separator: "|") }
+}
+
+/// Journal de diagnostic : ~/Library/Logs/NotchIsland/live-activities.log
+enum LiveLog {
+    static let url: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/NotchIsland")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("live-activities.log")
+    }()
+
+    static func write(_ s: String) {
+        let line = "[\(Date())] \(s)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        if size > 512_000 { try? FileManager.default.removeItem(at: url) }
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(data); try? h.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
+    static func dump(_ el: AXUIElement, depth: Int = 0) -> String {
+        guard depth < 9 else { return "" }
+        let attrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute,
+                     kAXDescriptionAttribute, kAXValueAttribute, "AXMaxValue"]
+        let line = attrs.compactMap { a -> String? in
+            guard let v = axValue(el, a) else { return nil }
+            let s = String(describing: v)
+            return s.isEmpty ? nil : "\(a.dropFirst(2))=\(s.prefix(120))"
+        }.joined(separator: " ")
+        var out = String(repeating: "  ", count: depth) + line + "\n"
+        for c in axChildren(el) { out += dump(c, depth: depth + 1) }
+        return out
+    }
+}
+
+final class LiveActivityWatcher {
+    var onChange: ((LiveActivity?) -> Void)?
+    var enabled = true {
+        didSet {
+            guard enabled != oldValue else { return }
+            if enabled { scan() } else { report(nil) }
+        }
+    }
+
+    private let hosts = ["com.apple.MenuBarAgent", "com.apple.controlcenter", "com.apple.systemuiserver"]
+    private let renderer = "com.apple.chrono.WidgetRenderer-Activities"
+    private var observers: [pid_t: AXObserver] = [:]
+    private var pending: DispatchWorkItem?
+    private var poll: Timer?
+    private var current: LiveActivity?
+    private var seenIDs: Set<String> = []
+    private var lastDump = ""
+
+    func start() {
+        if AXIsProcessTrusted() {
+            attach()
+        } else {
+            Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] t in
+                if AXIsProcessTrusted() { t.invalidate(); self?.attach() }
+            }
+        }
+    }
+
+    private func attach() {
+        for (_, obs) in observers {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        }
+        observers = [:]
+        let cb: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            Unmanaged<LiveActivityWatcher>.fromOpaque(refcon).takeUnretainedValue().scheduleScan()
+        }
+        let ref = Unmanaged.passUnretained(self).toOpaque()
+        for id in hosts {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+                let pid = app.processIdentifier
+                var obs: AXObserver?
+                guard AXObserverCreate(pid, cb, &obs) == .success, let obs else { continue }
+                let el = AXUIElementCreateApplication(pid)
+                for n in [kAXCreatedNotification, kAXUIElementDestroyedNotification, kAXLayoutChangedNotification,
+                          kAXValueChangedNotification, kAXTitleChangedNotification, kAXWindowCreatedNotification] {
+                    AXObserverAddNotification(obs, el, n as CFString, ref)
+                }
+                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+                observers[pid] = obs
+            }
+        }
+        scan()
+        schedulePoll()
+    }
+
+    private func scheduleScan() {
+        pending?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.scan() }
+        pending = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: w)
+    }
+
+    /// 1 s quand une activité est affichée (minuteur), sinon un filet de sécurité toutes les 10 s
+    private func schedulePoll() {
+        poll?.invalidate()
+        let every: TimeInterval = current == nil ? 10 : 1
+        let t = Timer(timeInterval: every, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            // MenuBarAgent redémarré → on se raccroche
+            let pids = Set(self.hosts.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+                .map(\.processIdentifier))
+            if pids != Set(self.observers.keys) { self.attach(); return }
+            self.scan()
+        }
+        t.tolerance = every * 0.2
+        RunLoop.main.add(t, forMode: .common)
+        poll = t
+    }
+
+    private func scan() {
+        guard enabled, AXIsProcessTrusted() else { return }
+        var found: LiveActivity?
+        for pid in observers.keys {
+            let app = AXUIElementCreateApplication(pid)
+            var roots = axChildren(app, kAXWindowsAttribute)
+            if let bar = axValue(app, "AXExtrasMenuBar") { roots.insert(bar as! AXUIElement, at: 0) }
+            for r in roots {
+                if let el = findLive(r, depth: 0) { found = parse(el); break }
+            }
+            if found != nil { break }
+        }
+        report(found)
+    }
+
+    private func isLive(_ el: AXUIElement) -> Bool {
+        let sub = axString(el, kAXSubroleAttribute) ?? ""
+        let ident = (axString(el, kAXIdentifierAttribute) ?? "").lowercased()
+        return sub == "AXLiveActivity" || ident.hasPrefix("live-activity") || ident.contains("liveactivity")
+    }
+
+    private func findLive(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth < 7 else { return nil }
+        if isLive(el) { return el }
+        if depth > 0, axString(el, kAXRoleAttribute) == kAXMenuBarItemRole {
+            let sig = axString(el, kAXIdentifierAttribute) ?? axString(el, kAXDescriptionAttribute) ?? ""
+            if !sig.isEmpty, seenIDs.insert(sig).inserted, seenIDs.count > 1 {
+                LiveLog.write("Nouvel élément de la barre des menus : \(sig)\n" + LiveLog.dump(el))
+            }
+        }
+        for c in axChildren(el) {
+            if let f = findLive(c, depth: depth + 1) { return f }
+        }
+        return nil
+    }
+
+    private func parse(_ el: AXUIElement) -> LiveActivity {
+        var texts: [String] = []
+        var progress: Double?
+        collect(el, depth: 0, texts: &texts, progress: &progress)
+        // Le rendu de l'iPhone vit parfois dans un autre processus : on y cherche aussi du texte
+        if texts.count < 2 {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: renderer) {
+                let a = AXUIElementCreateApplication(app.processIdentifier)
+                for w in axChildren(a, kAXWindowsAttribute) { collect(w, depth: 0, texts: &texts, progress: &progress) }
+            }
+        }
+        let key = axString(el, kAXIdentifierAttribute) ?? "live"
+        let desc = axString(el, kAXDescriptionAttribute) ?? axString(el, kAXTitleAttribute) ?? ""
+        let descParts = desc.components(separatedBy: ", ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+
+        let dump = LiveLog.dump(el)
+        if dump != lastDump {
+            lastDump = dump
+            LiveLog.write("Live Activity (\(key)) textes=\(texts) progression=\(progress.map { "\($0)" } ?? "-")\n" + dump)
+        }
+
+        var rest: [String] = []
+        var timer: String?
+        for t in texts {
+            if timer == nil, Self.looksLikeTimer(t) { timer = t } else { rest.append(t) }
+        }
+        var app = descParts.first ?? ""
+        if let i = rest.firstIndex(of: app), rest.count > 1 { rest.remove(at: i) }
+        if app.isEmpty, rest.count >= 3 { app = rest.removeFirst() }
+        if rest.isEmpty { rest = Array(descParts.dropFirst()) }
+        // Score sportif (ex. Forza Live : « 5 » à gauche, « 1 » à droite) → « 5 – 1 »
+        if rest.count >= 2, rest.allSatisfy({ $0.range(of: #"^\d{1,3}$"#, options: .regularExpression) != nil }) {
+            rest = [rest.joined(separator: " – ")]
+        }
+        let title = rest.first ?? app
+        let subtitle = rest.count > 1 ? rest[1] : ""
+        let label = rest.count > 2 ? rest[2...].joined(separator: " · ") : nil
+        let icon = NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.icon
+        // Pastille en deux parties (gauche / droite) → une par aile de l'encoche
+        var lead: String?, trail: String?
+        let sides = axChildren(el).filter { axString($0, kAXRoleAttribute) == kAXGroupRole }
+        if sides.count >= 2 {
+            var l: [String] = [], r: [String] = [], p: Double?
+            collect(sides[0], depth: 0, texts: &l, progress: &p)
+            collect(sides[sides.count - 1], depth: 0, texts: &r, progress: &p)
+            if !l.isEmpty || !r.isEmpty {
+                lead = l.isEmpty ? nil : l.joined(separator: " ")
+                trail = r.isEmpty ? nil : r.joined(separator: " ")
+            }
+        }
+        var logoRects: [CGRect] = []
+        if sides.count >= 2, let a = firstImage(sides[0]).flatMap(axFrame),
+           let b = firstImage(sides[sides.count - 1]).flatMap(axFrame) {
+            logoRects = [a, b]
+        }
+        var la = LiveActivity(key: key, app: app, title: title.isEmpty ? "Live Activity" : title,
+                              subtitle: subtitle, timer: timer, progress: progress, label: label, icon: icon,
+                              lead: lead, trail: trail, logoRects: logoRects)
+        attachLogos(&la)
+        return la
+    }
+
+    private func firstImage(_ el: AXUIElement, depth: Int = 0) -> AXUIElement? {
+        guard depth < 6 else { return nil }
+        if axString(el, kAXRoleAttribute) == kAXImageRole { return el }
+        for c in axChildren(el) { if let f = firstImage(c, depth: depth + 1) { return f } }
+        return nil
+    }
+
+    // Logos : capturés une fois par activité (ils ne changent pas avec le score)
+    private var logos: [String: [NSImage]] = [:]
+    private var capturing = false
+    private var askedCapture = false
+
+    private func attachLogos(_ la: inout LiveActivity) {
+        if let l = logos[la.key], l.count == 2 { la.leadLogo = l[0]; la.trailLogo = l[1]; return }
+        guard la.logoRects.count == 2, !capturing else { return }
+        guard CGPreflightScreenCaptureAccess() else {
+            // une seule demande : sans autorisation, pas de logos (rien sur les côtés)
+            if !askedCapture { askedCapture = true; _ = CGRequestScreenCaptureAccess() }
+            return
+        }
+        guard #available(macOS 14.0, *) else { return }
+        capturing = true
+        let key = la.key
+        LogoCapture.capture(la.logoRects) { [weak self] imgs in
+            guard let self else { return }
+            self.capturing = false
+            guard let imgs, imgs.count == 2 else { return }
+            self.logos[key] = imgs
+            self.scan()
+        }
+    }
+
+    private func collect(_ el: AXUIElement, depth: Int, texts: inout [String], progress: inout Double?) {
+        guard depth < 12, texts.count < 10 else { return }
+        let role = axString(el, kAXRoleAttribute) ?? ""
+        if role == kAXStaticTextRole || role == kAXButtonRole,
+           let v = (axString(el, kAXValueAttribute) ?? axString(el, kAXTitleAttribute))?
+               .trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !texts.contains(v) {
+            texts.append(v)
+        }
+        if progress == nil, role == kAXProgressIndicatorRole || role == kAXValueIndicatorRole || role == kAXLevelIndicatorRole,
+           let v = (axValue(el, kAXValueAttribute) as? NSNumber)?.doubleValue {
+            let maxV = (axValue(el, kAXMaxValueAttribute) as? NSNumber)?.doubleValue ?? (v > 1 ? 100 : 1)
+            if maxV > 0 { progress = min(1, max(0, v / maxV)) }
+        }
+        for c in axChildren(el) { collect(c, depth: depth + 1, texts: &texts, progress: &progress) }
+    }
+
+    static func looksLikeTimer(_ s: String) -> Bool {
+        s.range(of: #"^-?\d{1,2}(:\d{2}){1,2}$"#, options: .regularExpression) != nil ||
+        s.range(of: #"^\d+\s?(min|h|s|sec)$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private func report(_ la: LiveActivity?) {
+        guard la != current else { return }
+        let wasNil = current == nil
+        current = la
+        if wasNil != (la == nil) { schedulePoll() }
+        if la == nil { lastDump = ""; LiveLog.write("Live Activity terminée") }
+        onChange?(la)
+    }
+}
+
+/// Recopie des morceaux de l'écran (sans les fenêtres de NotchIsland, qui peuvent couvrir la pastille)
+@available(macOS 14.0, *)
+enum LogoCapture {
+    static func capture(_ rects: [CGRect], done: @escaping ([NSImage]?) -> Void) {
+        let finish: ([NSImage]?) -> Void = { r in DispatchQueue.main.async { done(r) } }
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, _ in
+            guard let content, let first = rects.first,
+                  let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: first.midX, y: first.midY)) })
+            else { return finish(nil) }
+            let mine = content.applications.filter { $0.processID == getpid() }
+            let filter = SCContentFilter(display: display, excludingApplications: mine, exceptingWindows: [])
+            let area = rects.dropFirst().reduce(first) { $0.union($1) }.insetBy(dx: -1, dy: -1)
+            let local = area.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+            let scale = CGFloat(filter.pointPixelScale)
+            let cfg = SCStreamConfiguration()
+            cfg.sourceRect = local
+            cfg.width = Int(local.width * scale)
+            cfg.height = Int(local.height * scale)
+            cfg.showsCursor = false
+            SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { cg, _ in
+                guard let cg else { return finish(nil) }
+                let imgs: [NSImage] = rects.compactMap { r in
+                    let c = CGRect(x: (r.minX - area.minX) * scale, y: (r.minY - area.minY) * scale,
+                                   width: r.width * scale, height: r.height * scale).integral
+                    return cg.cropping(to: c).map { NSImage(cgImage: $0, size: r.size) }
+                }
+                finish(imgs.count == rects.count ? imgs : nil)
+            }
+        }
     }
 }
 
@@ -635,6 +973,7 @@ final class Prefs: ObservableObject {
     @Published var privacy: Bool { didSet { Self.d.set(privacy, forKey: "pref.privacy") } }
     @Published var autoUpdate: Bool { didSet { Self.d.set(autoUpdate, forKey: "pref.autoUpdate") } }
     @Published var downloads: Bool { didSet { Self.d.set(downloads, forKey: "pref.downloads") } }
+    @Published var liveActivities: Bool { didSet { Self.d.set(liveActivities, forKey: "pref.liveActivities") } }
     /// Temps de survol avant l'ouverture (s)
     @Published var hoverDelay: Double { didSet { Self.d.set(hoverDelay, forKey: "pref.hoverDelay") } }
     /// Le survol est ignoré pendant ce temps après une frappe (s)
@@ -644,7 +983,7 @@ final class Prefs: ObservableObject {
         let d = Self.d
         d.register(defaults: [
             "pref.music": true, "pref.notifications": true, "pref.airpods": true, "pref.lowBattery": true,
-            "pref.charging": true, "pref.hud": true, "pref.privacy": true, "pref.autoUpdate": true, "pref.downloads": true,
+            "pref.charging": true, "pref.hud": true, "pref.privacy": true, "pref.autoUpdate": true, "pref.downloads": true, "pref.liveActivities": true,
             "pref.hoverDelay": 0.15, "pref.typingGuard": 0.8,
         ])
         music = d.bool(forKey: "pref.music")
@@ -653,6 +992,7 @@ final class Prefs: ObservableObject {
         lowBattery = d.bool(forKey: "pref.lowBattery")
         charging = d.bool(forKey: "pref.charging")
         downloads = d.bool(forKey: "pref.downloads")
+        liveActivities = d.bool(forKey: "pref.liveActivities")
         hud = d.bool(forKey: "pref.hud")
         privacy = d.bool(forKey: "pref.privacy")
         autoUpdate = d.bool(forKey: "pref.autoUpdate")
@@ -1116,6 +1456,7 @@ enum Banner: Equatable {
     case privacy(PrivacyState)
     case update(String)
     case download(String)
+    case live(LiveActivity)
 }
 
 final class NotchModel: ObservableObject {
@@ -1176,6 +1517,9 @@ final class NotchModel: ObservableObject {
     @Published var hud: HUDState?
     @Published var privacy = PrivacyState()
     @Published var updateVersion: String?
+    @Published var live: LiveActivity?
+    /// Fermée avec ✕ : masquée jusqu'à la prochaine activité
+    @Published var liveHidden = false
 
     let wing: CGFloat = 40
     let audio = AudioMonitor()
@@ -1195,11 +1539,12 @@ final class NotchModel: ObservableObject {
     }
 
     var isActive: Bool { audioActive || track?.isPlaying == true }
-    var showWings: Bool { isActive || !shelf.isEmpty || privacy.active }
+    var liveShown: Bool { live != nil && !liveHidden }
+    var showWings: Bool { isActive || !shelf.isEmpty || privacy.active || liveShown }
     var showShelf: Bool { !shelf.isEmpty || dropTargeted || externalDrag }
 
     var collapsedSize: CGSize {
-        showWings ? CGSize(width: notch.width + wing * 2, height: notch.height) : notch
+        showWings ? CGSize(width: notch.width + (liveShown ? LiveLayout.wing : wing) * 2, height: notch.height) : notch
     }
 
     private var expandedWidth: CGFloat { max(notch.width + 280, 480) }
@@ -1270,6 +1615,36 @@ final class NotchModel: ObservableObject {
 
     func airDropShelf() {
         NSSharingService(named: .sendViaAirDrop)?.perform(withItems: shelf)
+    }
+}
+
+extension NotchModel {
+    /// Fausse Live Activity de 30 s (bouton « Tester » des réglages, ou --demo-live)
+    func demoLive() {
+        var left = 12 * 60 + 4
+        let end = left - 30
+        func make() -> LiveActivity {
+            LiveActivity(key: "demo", app: "Livraison", title: "Livraison", subtitle: "Arrive dans 12 min",
+                         timer: String(format: "%d:%02d", left / 60, left % 60),
+                         progress: 0.62, label: "Étape 2 sur 3", icon: nil)
+        }
+        liveHidden = false
+        let la = make()
+        live = la
+        showBanner(.live(la), duration: 5)
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
+            guard let self, self.live?.key == "demo" else { t.invalidate(); return }
+            left -= 1
+            if left <= end {
+                t.invalidate()
+                self.live = nil
+                self.liveHidden = false
+                return
+            }
+            let la = make()
+            self.live = la
+            if case .live? = self.banner { self.banner = .live(la) }
+        }
     }
 }
 
@@ -1368,8 +1743,19 @@ struct NotchView: View {
                     ExpandedView(model: model).transition(.opacity)
                 } else if let h = model.hud {
                     HUDView(hud: h, notchHeight: model.notch.height).transition(.opacity)
+                } else if case .live(let la)? = model.banner, la.lead != nil || la.trail != nil {
+                    LiveScoreView(activity: la, notchHeight: model.notch.height).transition(.opacity)
+                } else if case .live(let la)? = model.banner {
+                    LiveCanvas(activity: la, elements: LiveLayout.banner, designWidth: LiveLayout.bannerWidth,
+                               notchHeight: model.notch.height).transition(.opacity)
                 } else if let b = model.banner {
                     BannerView(banner: b, notchHeight: model.notch.height).transition(.opacity)
+                } else if model.liveShown, let la = model.live, la.lead != nil || la.trail != nil {
+                    LiveSidesCompact(activity: la, notchWidth: model.notch.width, wing: LiveLayout.wing)
+                        .transition(.opacity)
+                } else if model.liveShown, let la = model.live {
+                    LiveCanvas(activity: la, elements: LiveLayout.compact, designWidth: LiveLayout.compactWidth,
+                               notchHeight: model.notch.height, compact: true).transition(.opacity)
                 } else {
                     CollapsedView(model: model).transition(.opacity)
                 }
@@ -1387,6 +1773,7 @@ struct NotchView: View {
         .animation(notchSpring, value: model.showWings)
         .animation(notchSpring, value: model.showShelf)
         .animation(notchSpring, value: model.banner)
+        .animation(notchSpring, value: model.liveShown)
         .animation(notchSpring, value: model.hud != nil)
     }
 }
@@ -1455,6 +1842,7 @@ struct BannerView: View {
                 case .privacy(let s): PrivacyCard(state: s)
                 case .update(let v): UpdateCard(version: v)
                 case .download(let name): DownloadCard(name: name)
+                case .live: EmptyView()
                 }
             }
             .padding(.horizontal, 18)
@@ -1750,10 +2138,297 @@ struct CollapsedView: View {
 }
 
 // Notch ouvert
+// Live Activity : disposition dessinée dans l'Atelier Live Activities (points, encoche de 32 pt)
+struct LiveEl: Identifiable {
+    enum Kind { case icon, title, sub, timer, progress, label, close }
+    let kind: Kind
+    let rect: CGRect
+    var font: CGFloat = 12
+    var id: String { "\(kind)-\(rect.minX)-\(rect.minY)" }
+    var isText: Bool { [.title, .sub, .label].contains(kind) }
+}
+
+enum LiveLayout {
+    static let wing: CGFloat = 48
+    static let designNotch: CGFloat = 32
+    static let compactWidth: CGFloat = 246
+    static let bannerWidth: CGFloat = 440
+    static let expandedWidth: CGFloat = 480
+
+    static let compact: [LiveEl] = [
+        LiveEl(kind: .icon, rect: CGRect(x: 17, y: 5, width: 20, height: 20)),
+        LiveEl(kind: .timer, rect: CGRect(x: 204, y: 8, width: 37, height: 15), font: 13),
+    ]
+    static let banner: [LiveEl] = [
+        LiveEl(kind: .icon, rect: CGRect(x: 46, y: 19, width: 53, height: 55)),
+        LiveEl(kind: .title, rect: CGRect(x: 178, y: 38, width: 84, height: 27), font: 20),
+        LiveEl(kind: .sub, rect: CGRect(x: 174, y: 65, width: 95, height: 16), font: 12),
+        LiveEl(kind: .timer, rect: CGRect(x: 344, y: 26, width: 72, height: 42), font: 25),
+    ]
+    static let expanded: [LiveEl] = [
+        LiveEl(kind: .icon, rect: CGRect(x: 34, y: 38, width: 40, height: 40)),
+        LiveEl(kind: .title, rect: CGRect(x: 199, y: 42, width: 84, height: 25), font: 20),
+        LiveEl(kind: .sub, rect: CGRect(x: 193, y: 65, width: 95, height: 20), font: 12),
+        LiveEl(kind: .timer, rect: CGRect(x: 368, y: 48, width: 74, height: 27), font: 25),
+        LiveEl(kind: .progress, rect: CGRect(x: 24, y: 104, width: 432, height: 6)),
+        LiveEl(kind: .label, rect: CGRect(x: 211, y: 120, width: 72, height: 19), font: 12),
+        LiveEl(kind: .close, rect: CGRect(x: 434, y: 8, width: 22, height: 22)),
+    ]
+
+    /// Les cadres de texte ont la taille du texte d'exemple : on les élargit autour de leur centre
+    /// jusqu'aux éléments voisins (icône, minuteur…), pour les titres plus longs.
+    static func textRect(_ el: LiveEl, in all: [LiveEl], width: CGFloat) -> CGRect {
+        let r = el.rect, c = r.midX
+        var left: CGFloat = 12, right = width - 12
+        for o in all where !o.isText && o.kind != .progress {
+            let q = o.rect
+            guard q.maxY > r.minY, q.minY < r.maxY else { continue }
+            if q.maxX <= c { left = max(left, q.maxX + 10) }
+            if q.minX >= c { right = min(right, q.minX - 10) }
+        }
+        let half = max(r.width / 2, min(c - left, right - c))
+        return CGRect(x: c - half, y: r.minY, width: half * 2, height: r.height)
+    }
+}
+
+let liveOrange = Color(red: 1, green: 0.624, blue: 0.039)
+
+struct LiveCanvas: View {
+    let activity: LiveActivity
+    let elements: [LiveEl]
+    let designWidth: CGFloat
+    let notchHeight: CGFloat
+    var compact = false
+    var onClose: (() -> Void)?
+
+    private var visible: [LiveEl] {
+        elements.filter { el in
+            switch el.kind {
+            case .sub: return !activity.subtitle.isEmpty
+            case .progress: return activity.progress != nil
+            case .label: return activity.label != nil
+            case .close: return onClose != nil
+            default: return true
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .topLeading) {
+                ForEach(visible) { el in
+                    let r = place(el, width: g.size.width)
+                    view(el)
+                        .frame(width: r.width, height: r.height)
+                        .offset(x: r.minX, y: r.minY)
+                }
+            }
+            .frame(width: g.size.width, height: g.size.height, alignment: .topLeading)
+        }
+    }
+
+    /// Coordonnées de l'atelier → vraie encoche (largeur et hauteur de l'encoche varient selon le Mac)
+    private func place(_ el: LiveEl, width: CGFloat) -> CGRect {
+        var r = el.isText ? LiveLayout.textRect(el, in: visible, width: designWidth) : el.rect
+        let dy = notchHeight - LiveLayout.designNotch
+        if compact {
+            // ailes : à gauche on garde x, à droite on s'accroche au bord droit
+            if r.midX > designWidth / 2 { r.origin.x = width - (designWidth - r.minX) }
+            r.origin.y += dy / 2
+        } else {
+            let sx = width / designWidth
+            r = CGRect(x: r.minX * sx, y: r.minY, width: r.width * sx, height: r.height)
+            if r.minY >= LiveLayout.designNotch { r.origin.y += dy }
+        }
+        return r
+    }
+
+    @ViewBuilder private func view(_ el: LiveEl) -> some View {
+        switch el.kind {
+        case .icon:
+            LiveIcon(image: activity.icon)
+        case .title:
+            Text(activity.title)
+                .font(.system(size: el.font, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.6)
+        case .sub:
+            Text(activity.subtitle)
+                .font(.system(size: el.font))
+                .foregroundStyle(Color(white: 0.63))
+                .lineLimit(1).minimumScaleFactor(0.8)
+        case .label:
+            Text(activity.label ?? "")
+                .font(.system(size: el.font, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.8)
+        case .timer:
+            if let t = activity.timer {
+                Text(t)
+                    .font(.system(size: el.font, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(liveOrange)
+                    .lineLimit(1).minimumScaleFactor(0.5)
+            }
+        case .progress:
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color(white: 0.23))
+                    Capsule().fill(liveOrange).frame(width: g.size.width * CGFloat(activity.progress ?? 0))
+                }
+            }
+            .animation(.easeOut(duration: 0.3), value: activity.progress)
+        case .close:
+            Button(action: { onClose?() }) {
+                ZStack {
+                    Circle().fill(Color(white: 0.17))
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color(white: 0.82))
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Masquer cette Live Activity")
+        }
+    }
+}
+
+/// Bannière / encoche ouverte pour un score : logos de part et d'autre, score au centre, nom de l'app au-dessus
+struct LiveScoreView: View {
+    let activity: LiveActivity
+    let notchHeight: CGFloat
+    var onClose: (() -> Void)?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: notchHeight)
+            HStack(spacing: 0) {
+                logo(activity.leadLogo)
+                VStack(spacing: 2) {
+                    if !activity.app.isEmpty {
+                        Text(activity.app)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(white: 0.55))
+                            .lineLimit(1)
+                    }
+                    HStack(spacing: 14) {
+                        score(activity.lead)
+                        Text("–").font(.system(size: 26, weight: .semibold)).foregroundStyle(Color(white: 0.45))
+                        score(activity.trail)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                logo(activity.trailLogo)
+            }
+            .padding(.horizontal, 34)
+            .frame(maxHeight: .infinity)
+        }
+        .overlay(alignment: .topTrailing) {
+            if let onClose {
+                Button(action: onClose) {
+                    ZStack {
+                        Circle().fill(Color(white: 0.17))
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color(white: 0.82))
+                    }
+                    .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("Masquer cette Live Activity")
+                .padding(.top, 8).padding(.trailing, 22)
+            }
+        }
+    }
+
+    private func score(_ s: String?) -> some View {
+        Text(s ?? "")
+            .font(.system(size: 32, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .contentTransition(.numericText())
+            .animation(.snappy, value: s)
+    }
+
+    @ViewBuilder private func logo(_ img: NSImage?) -> some View {
+        if let img {
+            Image(nsImage: img).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                .frame(width: 38, height: 38)
+        }
+    }
+}
+
+/// Encoche compacte façon Dynamic Island : côté gauche de la pastille dans l'aile gauche, côté droit dans l'aile droite
+struct LiveSidesCompact: View {
+    let activity: LiveActivity
+    let notchWidth: CGFloat
+    let wing: CGFloat
+
+    var body: some View {
+        HStack(spacing: 0) {
+            side(activity.lead, icon: true).frame(width: wing)
+            Spacer(minLength: notchWidth)
+            side(activity.trail, icon: false).frame(width: wing)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private func side(_ text: String?, icon: Bool) -> some View {
+        HStack(spacing: 5) {
+            if icon, let img = activity.leadLogo {
+                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).frame(width: 18, height: 18)
+            }
+            Text(text ?? "")
+                .font(.system(size: 15, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.5)
+                .contentTransition(.numericText())
+            if !icon, let img = activity.trailLogo {
+                Image(nsImage: img).resizable().aspectRatio(contentMode: .fit).frame(width: 18, height: 18)
+            }
+        }
+        .animation(.snappy, value: text)
+    }
+}
+
+struct LiveIcon: View {
+    let image: NSImage?
+
+    var body: some View {
+        GeometryReader { g in
+            let s = min(g.size.width, g.size.height)
+            Group {
+                if let image {
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                } else {
+                    Color.clear      // pas de vraie icône → rien, plutôt qu'une icône inventée
+                }
+            }
+            .frame(width: s, height: s)
+            .frame(width: g.size.width, height: g.size.height)
+        }
+    }
+}
+
 struct ExpandedView: View {
     @ObservedObject var model: NotchModel
 
     var body: some View {
+        Group {
+            if model.liveShown, let la = model.live, la.lead != nil || la.trail != nil {
+                LiveScoreView(activity: la, notchHeight: model.notch.height) {
+                    withAnimation(notchSpring) { model.liveHidden = true }
+                }
+            } else if model.liveShown, let la = model.live {
+                LiveCanvas(activity: la, elements: LiveLayout.expanded, designWidth: LiveLayout.expandedWidth,
+                           notchHeight: model.notch.height) {
+                    withAnimation(notchSpring) { model.liveHidden = true }
+                }
+            } else {
+                content
+            }
+        }
+        .contextMenu { menu }
+    }
+
+    @ViewBuilder private var content: some View {
         VStack(spacing: 8) {
             HeaderRow(model: model)
             if let t = model.track {
@@ -1766,17 +2441,18 @@ struct ExpandedView: View {
             }
             Spacer(minLength: 0)
         }
-        .contextMenu {
-            Button("Réglages…") { SettingsWindow.show(model: model) }
-            if let v = model.updateVersion {
-                Button("Installer la mise à jour \(v)") { Updater.shared.install() }
-            }
-            Button(model.launchAtLogin ? "✓ Lancer au démarrage" : "Lancer au démarrage") {
-                model.toggleLaunchAtLogin()
-            }
-            Divider()
-            Button("Quitter NotchIsland") { NSApp.terminate(nil) }
+    }
+
+    @ViewBuilder private var menu: some View {
+        Button("Réglages…") { SettingsWindow.show(model: model) }
+        if let v = model.updateVersion {
+            Button("Installer la mise à jour \(v)") { Updater.shared.install() }
         }
+        Button(model.launchAtLogin ? "✓ Lancer au démarrage" : "Lancer au démarrage") {
+            model.toggleLaunchAtLogin()
+        }
+        Divider()
+        Button("Quitter NotchIsland") { NSApp.terminate(nil) }
     }
 }
 
@@ -2038,7 +2714,19 @@ struct SettingsView: View {
                 Toggle("Animation de charge", isOn: $prefs.charging)
                 Toggle("Indicateur micro et caméra", isOn: $prefs.privacy)
                 Toggle("Volume et luminosité dans le notch", isOn: $prefs.hud)
-                if (prefs.hud || prefs.notifications) && !AXIsProcessTrusted() {
+                HStack {
+                    Toggle("Live Activities de l'iPhone", isOn: $prefs.liveActivities)
+                    Spacer()
+                    Button("Tester") { model.demoLive() }.disabled(!prefs.liveActivities)
+                }
+                if prefs.liveActivities && !CGPreflightScreenCaptureAccess() {
+                    HStack {
+                        Text("Logos (équipes…) : autoriser l'Enregistrement de l'écran.").font(.caption)
+                        Spacer()
+                        Button("Autoriser") { _ = CGRequestScreenCaptureAccess() }
+                    }
+                }
+                if (prefs.hud || prefs.notifications || prefs.liveActivities) && !AXIsProcessTrusted() {
                     Text("Autorise NotchIsland dans Réglages Système › Confidentialité › Accessibilité.")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -2132,6 +2820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var monitors: [Any] = []
     var timers: [Timer] = []
     let notifs = NotificationWatcher()
+    let liveWatcher = LiveActivityWatcher()
     let prefs = Prefs.shared
     let mediaKeys = MediaKeyTap()
     let privacyMonitor = PrivacyMonitor()
@@ -2213,6 +2902,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.model.showBanner(.notification(n), duration: 4.5)
         }
         notifs.start()
+
+        // Live Activities de l'iPhone (pastille de la barre des menus) → dans l'encoche
+        liveWatcher.onChange = { [weak self] la in
+            guard let self else { return }
+            let old = self.model.live
+            self.model.live = la
+            guard let la else {
+                self.model.liveHidden = false
+                if case .live? = self.model.banner { self.model.banner = nil }
+                return
+            }
+            if old?.key != la.key { self.model.liveHidden = false }
+            if self.model.liveHidden { return }
+            if old?.key != la.key || old?.content != la.content {
+                self.model.showBanner(.live(la), duration: 5)
+            } else if case .live? = self.model.banner {
+                self.model.banner = .live(la)          // minuteur à jour pendant la bannière
+            }
+        }
+        liveWatcher.enabled = prefs.liveActivities
+        liveWatcher.start()
+        prefs.$liveActivities.dropFirst().sink { [weak self] on in
+            self?.liveWatcher.enabled = on
+            if !on { self?.model.live = nil }
+        }.store(in: &bag)
+        if CommandLine.arguments.contains("--demo-score") {
+            // Score simulé (sans logos) : bannière puis encoche compacte, un but au bout de 8 s
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self else { return }
+                var la = LiveActivity(key: "demo-score", app: "Forza Live", title: "6 – 1", subtitle: "",
+                                      timer: nil, progress: nil, label: nil, icon: nil, lead: "6", trail: "1")
+                self.model.live = la
+                self.model.showBanner(.live(la), duration: 5)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { la.trail = "2"; self.model.live = la }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20) { self.model.live = nil }
+            }
+        }
+        if CommandLine.arguments.contains("--demo-live") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.model.demoLive() }
+        }
 
         // Volume / luminosité : on avale les touches → plus de HUD macOS
         mediaKeys.handler = { [weak self] key, down, flags in
