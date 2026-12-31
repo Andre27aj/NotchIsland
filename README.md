@@ -1,5 +1,7 @@
 <div align="center">
 
+<sub>**English** · [Français](README.fr.md)</sub>
+
 <img src="docs/logo.svg" width="128" alt="NotchIsland logo"/>
 
 # NotchIsland
@@ -18,7 +20,7 @@ Music, AirPods, notifications and battery, right where your eyes already are.
 
 <br/>
 
-**[⬇️ Download](https://github.com/Andre27aj/NotchIsland/releases/latest/download/NotchIsland.zip)** · **[🌐 Website](https://andre27aj.github.io/NotchIsland/)** · **[🛠 Build from source](#build-from-source)**
+**[⬇️ Download](https://github.com/Andre27aj/NotchIsland/releases/latest/download/NotchIsland.zip)** · **[🌐 Website](https://ajoaquim.com/#notchisland)** · **[🛠 Build from source](#build-from-source)**
 
 </div>
 
