@@ -32,15 +32,17 @@ Music, AirPods, notifications and battery, right where your eyes already are.
 | 🌊 **Live waveform** | Little iPhone-style bars that follow the **real** audio level of your Mac (YouTube, Discord, games…). Silent = no animation. |
 | 🎨 **Adaptive colors** | The waveform and progress bar take the dominant color of the album cover. |
 | 🎧 **AirPods** | Connect your AirPods and the notch pops open with left / right / case battery rings. |
-| 📱 **iPhone Live Activities** | *New in 1.5 (macOS 27).* Live Activities from your iPhone (scores, deliveries, timers…) move into the notch, Dynamic Island style: score in the wings, big banner when it changes, team logos when Screen Recording is allowed. |
+| 📱 **iPhone Live Activities** | *New in 1.5.* Live Activities from your iPhone (scores, deliveries, timers…) move into the notch, Dynamic Island style: score in the wings, big banner when it changes, team logos when Screen Recording is allowed. |
 | ⬇️ **Downloads** | *New in 1.5.* A short “Download finished” banner (Héon, Safari…), can be turned off. |
 | 💬 **Notifications** | Discord, iMessage and every other app show up briefly inside the notch. |
 | 🔆 **Volume & brightness** | Replaces the macOS HUD with a slim bar in the notch. ⇧⌥ + key for fine steps. |
 | 🎙 **Mic & camera** | Orange / green dots in the notch, with the app that is listening. |
 | 🔋 **Battery** | Charging animation with time until full, and a red alert at 20 % and 10 %. |
 | 📁 **File shelf** | Drop files on the notch, drag them back out anywhere, or AirDrop them in one click. |
-| ⚙️ **Settings** | Turn every module on or off, tune the hover delay. |
-| 🔄 **Auto-updates** | Checks GitHub Releases and installs new versions in one click. |
+| ⚙️ **Settings** | Turn every module on or off, tune the hover delay, preview the banners. |
+| 🖥 **Virtual notch** | Optional, off by default: draws the island at the top of the main screen when no screen has a notch. |
+| 🌍 **English & French** | The interface is in French if that is your Mac's preferred language, in English otherwise. |
+| 🔄 **Update alerts** | Checks GitHub Releases and opens the new version's page; you install it yourself. |
 | 🚀 **Launch at login** | Starts with your Mac. No Dock icon, no clutter. |
 
 ### Built to sip, not gulp 🔋
@@ -82,15 +84,23 @@ You need the Xcode Command Line Tools (`xcode-select --install`); the installer 
 
 ## 🔐 Permissions
 
-macOS asks for a few permissions the first time. Each one unlocks a feature, and nothing ever leaves your Mac.
+macOS asks for a few permissions. Each one unlocks a feature.
 
 | Permission | Why |
 |---|---|
-| **Automation → Spotify / Music** | Read the current track and control playback |
+| **Automation → Spotify / Music / Héon** | Read the current track and control playback |
 | **System audio recording** | Measure the sound level to animate the waveform (nothing is recorded) |
-| **Accessibility** | Read incoming notifications, and catch the volume / brightness keys to replace the macOS HUD |
+| **Accessibility** | Read incoming notifications and iPhone Live Activities, and catch the volume / brightness keys to replace the macOS HUD |
+| **Bluetooth** | Show your AirPods battery when they connect |
+| **Screen Recording** (optional) | Copy the logos shown in Live Activities, such as team logos (macOS 14+) |
 
 You can refuse any of them; the related feature is simply disabled.
+
+**Privacy.** The app goes online to check GitHub for updates (you can turn this off in Settings) and to fetch album artwork. The diagnostic log is off by default. To turn it on for troubleshooting, run the command below and restart the app; texts are masked in `~/Library/Logs/NotchIsland/live-activities.log`.
+
+```bash
+defaults write com.ajoaquim.notchisland debug.liveLog -bool true
+```
 
 ---
 
@@ -101,6 +111,7 @@ You can refuse any of them; the related feature is simply disabled.
 - **Open the app again** while it runs → Settings.
 - **Drag files** onto the notch → they go to the shelf. Double-click to open, drag out to move, ⇪ to AirDrop.
 - **Click the artwork** → opens the music app.
+- **Preview the banners** from Settings (or from the welcome window on first launch) to see them with sample data.
 
 ---
 
@@ -108,7 +119,7 @@ You can refuse any of them; the related feature is simply disabled.
 
 - macOS **13 Ventura** or later (live audio waveform needs **14.2+**)
 - Apple Silicon or Intel
-- A MacBook with a notch. The island hides itself when no notched screen is active (e.g. lid closed on an external display).
+- Best on a MacBook with a notch. When no notched screen is active (e.g. lid closed on an external display), the island hides itself unless you turn on the virtual notch in Settings.
 
 ---
 

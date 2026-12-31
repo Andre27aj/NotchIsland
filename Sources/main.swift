@@ -9,6 +9,13 @@ import ServiceManagement
 import UniformTypeIdentifiers
 import ScreenCaptureKit
 
+// MARK: - Langue
+
+/// Français si c'est la langue préférée du système, anglais sinon.
+/// Uniquement pour les textes affichés : rien de ce qui sert à détecter notifications ou minuteurs.
+let isFrench = Locale.preferredLanguages.first?.hasPrefix("fr") ?? false
+func tr(_ fr: String, _ en: String) -> String { isFrench ? fr : en }
+
 // MARK: - Lancement au démarrage
 
 enum LoginItem {
@@ -86,23 +93,69 @@ struct Track: Equatable {
     }
 }
 
+/// AppleScript passe par osascript, hors du fil principal : un lecteur qui ne répond pas ne fige rien
 enum Media {
+    /// Une file par lecteur : les appels s'y suivent dans l'ordre et un lecteur bloqué ne retient que la sienne
+    private final class Channel {
+        let queue: DispatchQueue
+        var answered = false    // lu et écrit sur la file
+        var waiting = 0         // commandes pas encore finies (fil principal)
+        init(_ name: String) { queue = DispatchQueue(label: "notchisland.media.\(name)", qos: .userInitiated) }
+    }
+    private static let channels = Dictionary(uniqueKeysWithValues: Player.all.map { ($0, Channel($0.rawValue)) })
+
+    /// Autorisation Automatisation refusée (true) ou accordée (false), appelé sur le fil principal
+    static var onAccess: ((Player, _ denied: Bool) -> Void)?
+
+    /// À appeler sur la file du lecteur uniquement
     @discardableResult
-    static func run(_ source: String) -> String? {
-        var err: NSDictionary?
-        guard let script = NSAppleScript(source: source) else { return nil }
-        let out = script.executeAndReturnError(&err)
-        return err == nil ? out.stringValue : nil
+    private static func osascript(_ source: String, _ p: Player) -> String? {
+        guard let channel = channels[p] else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", source]
+        let out = Pipe(), err = Pipe()
+        task.standardOutput = out
+        task.standardError = err
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        guard (try? task.run()) != nil else { return nil }
+
+        // Tant que le lecteur n'a jamais répondu, macOS attend peut-être ta réponse à la demande d'autorisation
+        if done.wait(timeout: .now() + (channel.answered ? 5 : 60)) == .timedOut {
+            task.terminate()
+            if done.wait(timeout: .now() + 1) == .timedOut { kill(task.processIdentifier, SIGKILL) }
+            return nil
+        }
+
+        let ok = task.terminationStatus == 0
+        let errorText = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        if ok { channel.answered = true }
+        if ok || errorText.contains("(-1743)") { DispatchQueue.main.async { onAccess?(p, !ok) } }
+        guard ok, var s = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) else { return nil }
+        if s.hasSuffix("\n") { s.removeLast() }
+        return s
     }
 
-    static func current() -> Track? {
-        var paused: Track?
+    /// Morceau en cours, rendu sur le fil principal
+    static func current(_ done: @escaping (Track?) -> Void) {
+        let group = DispatchGroup()
+        var found: [Player: Track] = [:]    // fil principal
         for p in Player.all where p.isRunning {
-            guard let t = fetch(p) else { continue }
-            if t.isPlaying { return t }
-            if paused == nil { paused = t }
+            guard let channel = channels[p] else { continue }
+            group.enter()
+            channel.queue.async {
+                let t = fetch(p)
+                DispatchQueue.main.async {
+                    found[p] = t
+                    group.leave()
+                }
+            }
         }
-        return paused
+        group.notify(queue: .main) {
+            let tracks = Player.all.compactMap { found[$0] }
+            done(tracks.first { $0.isPlaying } ?? tracks.first)
+        }
     }
 
     private static func num(_ s: String) -> Double {
@@ -124,7 +177,8 @@ enum Media {
             return (name of current track) & "||" & (artist of current track) & "||" & \(art) & "||" & (player state as string) & "||" & ((duration of current track) as string) & "||" & ((player position) as string)
         end tell
         """
-        guard let s = run(src), !s.isEmpty else { return nil }
+        // Revérifié ici : « tell » relancerait un lecteur quitté entre-temps
+        guard p.isRunning, let s = osascript(src, p), !s.isEmpty else { return nil }
         let parts = s.components(separatedBy: "||")
         guard parts.count == 6 else { return nil }
         var duration = num(parts[4])
@@ -136,16 +190,34 @@ enum Media {
     }
 
     /// Pochette de Musique (l'appli ne donne pas d'URL, on récupère les octets de l'image)
-    static func musicArtworkImage() -> NSImage? {
-        var err: NSDictionary?
-        guard let s = NSAppleScript(source: "tell application \"Music\" to get data of artwork 1 of current track") else { return nil }
-        let d = s.executeAndReturnError(&err)
-        guard err == nil else { return nil }
-        return NSImage(data: d.data)
+    /// osascript ne renvoie pas d'octets bruts : ils passent par un fichier temporaire.
+    /// `done` est appelé en arrière-plan.
+    static func musicArtwork(_ done: @escaping (NSImage?) -> Void) {
+        channels[.music]?.queue.async {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("NotchIsland-art-\(UUID().uuidString)")
+            let src = """
+            tell application id "\(Player.music.bundleID)" to set d to raw data of artwork 1 of current track
+            set f to open for access POSIX file "\(file.path)" with write permission
+            write d to f
+            close access f
+            """
+            var img: NSImage?
+            if Player.music.isRunning, osascript(src, .music) != nil, let data = try? Data(contentsOf: file) {
+                img = NSImage(data: data)
+            }
+            try? FileManager.default.removeItem(at: file)
+            DispatchQueue.global(qos: .utility).async { done(img) }
+        }
     }
 
     static func command(_ cmd: String, _ p: Player) {
-        run("tell application id \"\(p.bundleID)\" to \(cmd)")
+        // Lecteur bloqué : au-delà de 3 commandes en attente, les clics sont ignorés
+        guard let channel = channels[p], channel.waiting < 3 else { return }
+        channel.waiting += 1
+        channel.queue.async {
+            if p.isRunning { osascript("tell application id \"\(p.bundleID)\" to \(cmd)", p) }
+            DispatchQueue.main.async { channel.waiting -= 1 }
+        }
     }
 
     static func seek(_ p: Player, to seconds: Double) {
@@ -443,7 +515,11 @@ struct LiveActivity: Equatable {
 }
 
 /// Journal de diagnostic : ~/Library/Logs/NotchIsland/live-activities.log
+/// Désactivé par défaut, textes masqués. Pour l'activer (puis relancer l'appli) :
+///   defaults write com.ajoaquim.notchisland debug.liveLog -bool true
 enum LiveLog {
+    static let enabled = UserDefaults.standard.bool(forKey: "debug.liveLog")
+
     static let url: URL = {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/NotchIsland")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -451,6 +527,7 @@ enum LiveLog {
     }()
 
     static func write(_ s: String) {
+        guard enabled else { return }
         let line = "[\(Date())] \(s)\n"
         guard let data = line.data(using: .utf8) else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
@@ -468,7 +545,10 @@ enum LiveLog {
                      kAXDescriptionAttribute, kAXValueAttribute, "AXMaxValue"]
         let line = attrs.compactMap { a -> String? in
             guard let v = axValue(el, a) else { return nil }
-            let s = String(describing: v)
+            var s = String(describing: v)
+            // Seuls la structure et les nombres sont écrits : titres, descriptions et textes sont masqués
+            let structural = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute].contains(a)
+            if !s.isEmpty, !structural, !(v is NSNumber) { s = "‹masqué›" }
             return s.isEmpty ? nil : "\(a.dropFirst(2))=\(s.prefix(120))"
         }.joined(separator: " ")
         var out = String(repeating: "  ", count: depth) + line + "\n"
@@ -583,8 +663,9 @@ final class LiveActivityWatcher {
         if isLive(el) { return el }
         if depth > 0, axString(el, kAXRoleAttribute) == kAXMenuBarItemRole {
             let sig = axString(el, kAXIdentifierAttribute) ?? axString(el, kAXDescriptionAttribute) ?? ""
-            if !sig.isEmpty, seenIDs.insert(sig).inserted, seenIDs.count > 1 {
-                LiveLog.write("Nouvel élément de la barre des menus : \(sig)\n" + LiveLog.dump(el))
+            if !sig.isEmpty, seenIDs.insert(sig).inserted, seenIDs.count > 1, LiveLog.enabled {
+                let ident = axString(el, kAXIdentifierAttribute) ?? "sans identifiant"
+                LiveLog.write("Nouvel élément de la barre des menus : \(ident)\n" + LiveLog.dump(el))
             }
         }
         for c in axChildren(el) {
@@ -608,10 +689,10 @@ final class LiveActivityWatcher {
         let desc = axString(el, kAXDescriptionAttribute) ?? axString(el, kAXTitleAttribute) ?? ""
         let descParts = desc.components(separatedBy: ", ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 
-        let dump = LiveLog.dump(el)
+        let dump = LiveLog.enabled ? LiveLog.dump(el) : ""
         if dump != lastDump {
             lastDump = dump
-            LiveLog.write("Live Activity (\(key)) textes=\(texts) progression=\(progress.map { "\($0)" } ?? "-")\n" + dump)
+            LiveLog.write("Live Activity (\(key)) textes=\(texts.count) progression=\(progress.map { "\($0)" } ?? "-")\n" + dump)
         }
 
         var rest: [String] = []
@@ -974,6 +1055,8 @@ final class Prefs: ObservableObject {
     @Published var autoUpdate: Bool { didSet { Self.d.set(autoUpdate, forKey: "pref.autoUpdate") } }
     @Published var downloads: Bool { didSet { Self.d.set(downloads, forKey: "pref.downloads") } }
     @Published var liveActivities: Bool { didSet { Self.d.set(liveActivities, forKey: "pref.liveActivities") } }
+    /// Île dessinée en haut de l'écran principal quand aucun écran n'a d'encoche
+    @Published var virtualNotch: Bool { didSet { Self.d.set(virtualNotch, forKey: "pref.virtualNotch") } }
     /// Temps de survol avant l'ouverture (s)
     @Published var hoverDelay: Double { didSet { Self.d.set(hoverDelay, forKey: "pref.hoverDelay") } }
     /// Le survol est ignoré pendant ce temps après une frappe (s)
@@ -993,6 +1076,7 @@ final class Prefs: ObservableObject {
         charging = d.bool(forKey: "pref.charging")
         downloads = d.bool(forKey: "pref.downloads")
         liveActivities = d.bool(forKey: "pref.liveActivities")
+        virtualNotch = d.bool(forKey: "pref.virtualNotch")   // absent = désactivée
         hud = d.bool(forKey: "pref.hud")
         privacy = d.bool(forKey: "pref.privacy")
         autoUpdate = d.bool(forKey: "pref.autoUpdate")
@@ -1331,15 +1415,15 @@ final class Updater: ObservableObject {
     static let shared = Updater()
     static let repo = "Andre27aj/NotchIsland"
 
-    enum Status: Equatable { case idle, checking, upToDate, available(String), downloading, failed(String) }
+    enum Status: Equatable { case idle, checking, upToDate, available(String), failed(String) }
     @Published var status: Status = .idle
     var onAvailable: ((String) -> Void)?
-    private var downloadURL: URL?
+    private var releaseURL: URL?
 
     var current: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
 
     func check(silent: Bool) {
-        guard status != .checking, status != .downloading,
+        guard status != .checking,
               let api = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest") else { return }
         status = .checking
         var req = URLRequest(url: api)
@@ -1351,16 +1435,14 @@ final class Updater: ObservableObject {
                 guard let data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let tag = json["tag_name"] as? String,
-                      let assets = json["assets"] as? [[String: Any]],
-                      let asset = assets.first(where: { ($0["name"] as? String) == "NotchIsland.zip" }),
-                      let link = asset["browser_download_url"] as? String,
-                      let url = URL(string: link), url.host == "github.com" else {
-                    self.status = silent ? .idle : .failed("GitHub injoignable")
+                      let link = json["html_url"] as? String,
+                      let url = URL(string: link), url.scheme == "https", url.host == "github.com" else {
+                    self.status = silent ? .idle : .failed(tr("GitHub injoignable", "GitHub unreachable"))
                     return
                 }
                 let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
                 if Self.isNewer(version, than: self.current) {
-                    self.downloadURL = url
+                    self.releaseURL = url
                     self.status = .available(version)
                     self.onAvailable?(version)
                 } else {
@@ -1380,69 +1462,11 @@ final class Updater: ObservableObject {
         return false
     }
 
-    /// Télécharge, vérifie, remplace l'appli puis la relance
-    func install() {
-        guard case .available = status, let url = downloadURL else { return }
-        let dest = Bundle.main.bundleURL
-        guard dest.pathExtension == "app",
-              FileManager.default.isWritableFile(atPath: dest.deletingLastPathComponent().path) else {
-            status = .failed("Dossier de l'appli non modifiable")
-            return
-        }
-        status = .downloading
-        URLSession.shared.downloadTask(with: url) { [weak self] tmp, _, _ in
-            let result = tmp.flatMap { Self.unpack($0) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                guard let newApp = result else { self.status = .failed("Téléchargement invalide"); return }
-                self.relaunch(replacing: dest, with: newApp)
-            }
-        }.resume()
-    }
-
-    private static func unpack(_ zip: URL) -> URL? {
-        let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("NotchIslandUpdate-\(UUID().uuidString)")
-        guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return nil }
-        let archive = dir.appendingPathComponent("NotchIsland.zip")
-        guard (try? fm.moveItem(at: zip, to: archive)) != nil,
-              run("/usr/bin/ditto", ["-x", "-k", archive.path, dir.path]) else { return nil }
-        let app = dir.appendingPathComponent("NotchIsland.app")
-        // Même appli (identifiant) et signature intacte
-        guard Bundle(url: app)?.bundleIdentifier == Bundle.main.bundleIdentifier,
-              run("/usr/bin/codesign", ["--verify", "--deep", app.path]) else { return nil }
-        return app
-    }
-
-    @discardableResult
-    private static func run(_ tool: String, _ args: [String]) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: tool)
-        p.arguments = args
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
-    }
-
-    private func relaunch(replacing dest: URL, with newApp: URL) {
-        // Attend la fin de ce processus, remplace l'appli (avec retour arrière si échec) et la relance
-        let script = """
-        while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        mv "$2" "$4" || exit 1
-        if ditto "$3" "$2"; then rm -rf "$4"; else rm -rf "$2"; mv "$4" "$2"; fi
-        xattr -cr "$2" 2>/dev/null
-        open "$2"
-        """
-        let backup = newApp.deletingLastPathComponent().appendingPathComponent("NotchIsland-old.app")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script, "sh", "\(getpid())", dest.path, newApp.path, backup.path]
-        do {
-            try p.run()
-            NSApp.terminate(nil)
-        } catch {
-            status = .failed("Installation impossible")
-        }
+    /// Pas d'installation automatique tant que les versions ne sont pas signées avec une clé :
+    /// on ouvre la page de la version, le téléchargement se fait à la main
+    func openRelease() {
+        guard case .available = status, let url = releaseURL else { return }
+        if !NSWorkspace.shared.open(url) { status = .failed(tr("Impossible d'ouvrir le navigateur", "Couldn't open the browser")) }
     }
 }
 
@@ -1494,8 +1518,7 @@ final class NotchModel: ObservableObject {
             }
         }
         if t.player == .music {
-            let img = Media.musicArtworkImage()
-            DispatchQueue.global(qos: .utility).async { apply(img) }
+            Media.musicArtwork(apply)
         } else if let url = t.artworkURL {
             URLSession.shared.dataTask(with: url) { data, _, _ in
                 apply(data.flatMap { NSImage(data: $0) })
@@ -1525,8 +1548,15 @@ final class NotchModel: ObservableObject {
     let audio = AudioMonitor()
     private var hudWork: DispatchWorkItem?
 
+    /// Lecteurs que macOS nous interdit de contrôler (affiché dans les réglages)
+    @Published var automationDenied: Set<Player> = []
+
     init() {
         audio.onActiveChange = { [weak self] a in self?.audioActive = a }
+        Media.onAccess = { [weak self] p, denied in
+            guard let self, self.automationDenied.contains(p) != denied else { return }
+            if denied { self.automationDenied.insert(p) } else { self.automationDenied.remove(p) }
+        }
     }
 
     func showHUD(_ h: HUDState) {
@@ -1562,8 +1592,33 @@ final class NotchModel: ObservableObject {
         return collapsedSize
     }
 
+    private var refreshing = false
+    private var refreshAgain = false
+
+    /// Accueil du premier lancement ouvert : on ne déclenche aucune demande d'autorisation avant de l'avoir expliquée
+    var onboarding = false
+    /// Une île est affichée (vraie encoche ou virtuelle)
+    @Published var islandVisible = false
+    private var previewWork: [DispatchWorkItem] = []
+
     func refreshMedia() {
-        let t = Prefs.shared.music ? Media.current() : nil
+        guard !onboarding else { return }
+        guard Prefs.shared.music else { setTrack(nil); return }
+        // Une seule lecture à la fois ; les demandes arrivées pendant ce temps en donnent une de plus
+        guard !refreshing else { refreshAgain = true; return }
+        refreshing = true
+        Media.current { [weak self] t in
+            guard let self else { return }
+            self.refreshing = false
+            if Prefs.shared.music { self.setTrack(t) }
+            if self.refreshAgain {
+                self.refreshAgain = false
+                self.refreshMedia()
+            }
+        }
+    }
+
+    private func setTrack(_ t: Track?) {
         if t != track { track = t }
         updateArtwork(t)
     }
@@ -1619,14 +1674,43 @@ final class NotchModel: ObservableObject {
 }
 
 extension NotchModel {
+    /// Aperçu : chaque bannière à la suite, avec de fausses données
+    func demoBanners() {
+        previewWork.forEach { $0.cancel() }
+        let banners: [Banner] = [
+            .airpods(AirPodsInfo(name: "AirPods Pro", left: 82, right: 79, caseLevel: 54)),
+            .notification(NotifInfo(app: "Messages", title: "Camille",
+                                    body: tr("On se retrouve à 18 h ?", "See you at 6?"), icon: nil)),
+            .charging(level: 64, minutes: 48),
+            .lowBattery(18),
+            .privacy(PrivacyState(mic: true, camera: true)),
+            .download(tr("Vacances.zip", "Holiday.zip")),
+            .update("9.9"),
+        ]
+        let step = 2.5
+        previewWork = banners.enumerated().map { i, banner -> DispatchWorkItem in
+            let w = DispatchWorkItem { [weak self] in self?.showBanner(banner, duration: step) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * step, execute: w)
+            return w
+        }
+        // La Live Activity ferme la marche
+        let last = DispatchWorkItem { [weak self] in
+            if Prefs.shared.liveActivities { self?.demoLive() }
+        }
+        previewWork.append(last)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(banners.count) * step, execute: last)
+    }
+
     /// Fausse Live Activity de 30 s (bouton « Tester » des réglages, ou --demo-live)
     func demoLive() {
+        guard live?.key != "demo" else { return }   // une seule à la fois
         var left = 12 * 60 + 4
         let end = left - 30
         func make() -> LiveActivity {
-            LiveActivity(key: "demo", app: "Livraison", title: "Livraison", subtitle: "Arrive dans 12 min",
+            LiveActivity(key: "demo", app: tr("Livraison", "Delivery"), title: tr("Livraison", "Delivery"),
+                         subtitle: tr("Arrive dans 12 min", "Arriving in 12 min"),
                          timer: String(format: "%d:%02d", left / 60, left % 60),
-                         progress: 0.62, label: "Étape 2 sur 3", icon: nil)
+                         progress: 0.62, label: tr("Étape 2 sur 3", "Step 2 of 3"), icon: nil)
         }
         liveHidden = false
         let la = make()
@@ -1814,9 +1898,9 @@ struct HUDView: View {
                 .frame(height: 6)
                 .animation(.easeOut(duration: 0.12), value: shown)
                 Text("\(Int((shown * 100).rounded()))")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.8))
+                    .foregroundStyle(.white.opacity(0.9))
                     .frame(width: 26, alignment: .trailing)
             }
             .padding(.horizontal, 18)
@@ -1864,13 +1948,13 @@ struct AirPodsCard: View {
                 .opacity(pop ? 1 : 0)
             VStack(alignment: .leading, spacing: 2) {
                 Text(info.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text("Connectés").font(.system(size: 11)).foregroundStyle(.gray)
+                Text(tr("Connectés", "Connected")).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
             }
             .foregroundStyle(.white)
             Spacer(minLength: 0)
-            if let l = info.left { BatteryRing(value: l, label: "G") }
-            if let r = info.right { BatteryRing(value: r, label: "D") }
-            if let c = info.caseLevel { BatteryRing(value: c, label: "Boîtier") }
+            if let l = info.left { BatteryRing(value: l, label: tr("G", "L")) }
+            if let r = info.right { BatteryRing(value: r, label: tr("D", "R")) }
+            if let c = info.caseLevel { BatteryRing(value: c, label: tr("Boîtier", "Case")) }
             if info.left == nil, info.right == nil, let m = info.main { BatteryRing(value: m, label: "") }
         }
         .onAppear { withAnimation(.spring(response: 0.45, dampingFraction: 0.6)) { pop = true } }
@@ -1888,11 +1972,11 @@ struct LowBatteryCard: View {
                 .foregroundStyle(.red)
                 .opacity(pulse ? 0.45 : 1)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Batterie faible").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                Text("Branche ton chargeur").font(.system(size: 11)).foregroundStyle(.gray)
+                Text(tr("Batterie faible", "Low battery")).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(tr("Branche ton chargeur", "Plug in your charger")).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
             }
             Spacer(minLength: 0)
-            Text("\(level) %")
+            Text(tr("\(level) %", "\(level)%"))
                 .font(.system(size: 20, weight: .bold, design: .rounded))
                 .foregroundStyle(.red)
                 .monospacedDigit()
@@ -1910,9 +1994,11 @@ struct ChargingCard: View {
     @State private var glow = false
 
     private var subtitle: String {
-        if level >= 100 { return "Batterie pleine" }
-        guard let m = minutes else { return "Calcul du temps restant…" }
-        return m >= 60 ? "Pleine dans \(m / 60) h \(String(format: "%02d", m % 60))" : "Pleine dans \(m) min"
+        if level >= 100 { return tr("Batterie pleine", "Fully charged") }
+        guard let m = minutes else { return tr("Calcul du temps restant…", "Calculating time left…") }
+        let mm = String(format: "%02d", m % 60)
+        return m >= 60 ? tr("Pleine dans \(m / 60) h \(mm)", "Full in \(m / 60) h \(mm)")
+                       : tr("Pleine dans \(m) min", "Full in \(m) min")
     }
 
     var body: some View {
@@ -1924,8 +2010,8 @@ struct ChargingCard: View {
                 .scaleEffect(fill ? 1 : 0.4)
                 .frame(width: 34)
             VStack(alignment: .leading, spacing: 2) {
-                Text("En charge").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                Text(subtitle).font(.system(size: 11)).foregroundStyle(.gray)
+                Text(tr("En charge", "Charging")).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(subtitle).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
             }
             Spacer(minLength: 0)
             ZStack(alignment: .leading) {
@@ -1937,7 +2023,7 @@ struct ChargingCard: View {
                     .frame(width: max(4, 42 * CGFloat(fill ? level : 0) / 100), height: 18)
                     .padding(.leading, 3)
             }
-            Text("\(level) %")
+            Text(tr("\(level) %", "\(level)%"))
                 .font(.system(size: 18, weight: .bold, design: .rounded))
                 .foregroundStyle(.green)
                 .monospacedDigit()
@@ -1964,8 +2050,8 @@ struct PrivacyCard: View {
     let state: PrivacyState
 
     private var title: String {
-        if state.mic && state.camera { return "Micro et caméra actifs" }
-        return state.camera ? "Caméra active" : "Micro actif"
+        if state.mic && state.camera { return tr("Micro et caméra actifs", "Microphone and camera in use") }
+        return state.camera ? tr("Caméra active", "Camera in use") : tr("Micro actif", "Microphone in use")
     }
 
     var body: some View {
@@ -1982,9 +2068,9 @@ struct PrivacyCard: View {
             .frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                Text(state.apps.isEmpty ? "Utilisé par une application" : state.appNames.joined(separator: ", "))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.gray)
+                Text(state.apps.isEmpty ? tr("Utilisé par une application", "Used by an app") : state.appNames.joined(separator: ", "))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.75))
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -2001,8 +2087,8 @@ struct DownloadCard: View {
                 .font(.system(size: 28, weight: .medium))
                 .foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Téléchargement terminé").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                Text(name).font(.system(size: 11)).foregroundStyle(.gray).lineLimit(1).truncationMode(.middle)
+                Text(tr("Téléchargement terminé", "Download complete")).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(name).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 0)
         }
@@ -2018,8 +2104,8 @@ struct UpdateCard: View {
                 .font(.system(size: 28))
                 .foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Mise à jour \(version) disponible").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                Text("Ouvre le notch pour l'installer").font(.system(size: 11)).foregroundStyle(.gray)
+                Text(tr("Mise à jour \(version) disponible", "Update \(version) available")).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text(tr("Ouvre le notch pour voir la version", "Open the notch to view it")).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
             }
             Spacer(minLength: 0)
         }
@@ -2039,11 +2125,11 @@ struct BatteryRing: View {
                     .trim(from: 0, to: shown ? CGFloat(value) / 100 : 0)
                     .stroke(value <= 20 ? Color.red : Color.green, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                Text("\(value)").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                Text("\(value)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
             }
             .frame(width: 32, height: 32)
             if !label.isEmpty {
-                Text(label).font(.system(size: 9)).foregroundStyle(.gray)
+                Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.85))
             }
         }
         .onAppear { withAnimation(.easeOut(duration: 0.8).delay(0.15)) { shown = true } }
@@ -2072,7 +2158,7 @@ struct NotifCard: View {
             .foregroundStyle(.white)
             Spacer(minLength: 0)
             if !info.app.isEmpty {
-                Text(info.app).font(.system(size: 10)).foregroundStyle(.gray).lineLimit(1)
+                Text(info.app).font(.system(size: 12)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
             }
         }
     }
@@ -2230,7 +2316,8 @@ struct LiveCanvas: View {
     /// Coordonnées de l'atelier → vraie encoche (largeur et hauteur de l'encoche varient selon le Mac)
     private func place(_ el: LiveEl, width: CGFloat) -> CGRect {
         var r = el.isText ? LiveLayout.textRect(el, in: visible, width: designWidth) : el.rect
-        let dy = notchHeight - LiveLayout.designNotch
+        // Les vraies encoches font au moins 32 pt ; l'encoche virtuelle peut être plus basse
+        let dy = max(0, notchHeight - LiveLayout.designNotch)
         if compact {
             // ailes : à gauche on garde x, à droite on s'accroche au bord droit
             if r.midX > designWidth / 2 { r.origin.x = width - (designWidth - r.minX) }
@@ -2286,7 +2373,7 @@ struct LiveCanvas: View {
                 }
             }
             .buttonStyle(.plain)
-            .help("Masquer cette Live Activity")
+            .help(tr("Masquer cette Live Activity", "Hide this Live Activity"))
         }
     }
 }
@@ -2305,8 +2392,8 @@ struct LiveScoreView: View {
                 VStack(spacing: 2) {
                     if !activity.app.isEmpty {
                         Text(activity.app)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color(white: 0.55))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color(white: 0.75))
                             .lineLimit(1)
                     }
                     HStack(spacing: 14) {
@@ -2331,7 +2418,7 @@ struct LiveScoreView: View {
                     .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .help("Masquer cette Live Activity")
+                .help(tr("Masquer cette Live Activity", "Hide this Live Activity"))
                 .padding(.top, 8).padding(.trailing, 22)
             }
         }
@@ -2444,15 +2531,15 @@ struct ExpandedView: View {
     }
 
     @ViewBuilder private var menu: some View {
-        Button("Réglages…") { SettingsWindow.show(model: model) }
+        Button(tr("Réglages…", "Settings…")) { SettingsWindow.show(model: model) }
         if let v = model.updateVersion {
-            Button("Installer la mise à jour \(v)") { Updater.shared.install() }
+            Button(tr("Voir la mise à jour \(v) sur GitHub", "View update \(v) on GitHub")) { Updater.shared.openRelease() }
         }
-        Button(model.launchAtLogin ? "✓ Lancer au démarrage" : "Lancer au démarrage") {
+        Button((model.launchAtLogin ? "✓ " : "") + tr("Lancer au démarrage", "Launch at login")) {
             model.toggleLaunchAtLogin()
         }
         Divider()
-        Button("Quitter NotchIsland") { NSApp.terminate(nil) }
+        Button(tr("Quitter NotchIsland", "Quit NotchIsland")) { NSApp.terminate(nil) }
     }
 }
 
@@ -2466,11 +2553,11 @@ struct HeaderRow: View {
             }
             Spacer()
             if let v = model.updateVersion {
-                Button { Updater.shared.install() } label: {
+                Button { Updater.shared.openRelease() } label: {
                     Label(v, systemImage: "arrow.down.circle.fill").foregroundStyle(.green)
                 }
                 .buttonStyle(.plain)
-                .help("Installer la mise à jour \(v)")
+                .help(tr("Voir la mise à jour \(v) sur GitHub", "View update \(v) on GitHub"))
             }
             if model.privacy.active { PrivacyDots(state: model.privacy) }
             if let b = model.battery {
@@ -2560,7 +2647,7 @@ struct ProgressBar: View {
             HStack(spacing: 8) {
                 Text(formatTime(dragFraction.map { $0 * track.duration } ?? pos))
                     .monospacedDigit()
-                    .frame(width: 34, alignment: .trailing)
+                    .frame(width: 38, alignment: .trailing)
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.white.opacity(0.18))
@@ -2585,10 +2672,10 @@ struct ProgressBar: View {
                 .frame(height: 12)
                 Text(formatTime(track.duration))
                     .monospacedDigit()
-                    .frame(width: 34, alignment: .leading)
+                    .frame(width: 38, alignment: .leading)
             }
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.gray)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white.opacity(0.75))
         }
     }
 }
@@ -2600,11 +2687,11 @@ struct EmptyMedia: View {
         HStack(spacing: 10) {
             if model.audioActive {
                 Image(systemName: "speaker.wave.2.fill")
-                Text("Son en cours")
+                Text(tr("Son en cours", "Audio playing"))
                 Equalizer(audio: model.audio, playing: true, color: .white)
             } else {
                 Image(systemName: "music.note.list")
-                Text("Rien en lecture")
+                Text(tr("Rien en lecture", "Nothing playing"))
             }
         }
         .font(.system(size: 13, weight: .medium))
@@ -2623,7 +2710,7 @@ struct ShelfRow: View {
             if model.shelf.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "tray.and.arrow.down.fill")
-                    Text("Dépose tes fichiers ici")
+                    Text(tr("Dépose tes fichiers ici", "Drop your files here"))
                 }
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(model.dropTargeted ? Color.green : Color.gray)
@@ -2643,7 +2730,7 @@ struct ShelfRow: View {
                 }
                 VStack(spacing: 4) {
                     smallButton("square.and.arrow.up", help: "AirDrop") { model.airDropShelf() }
-                    smallButton("xmark", help: "Vider") { model.shelf.removeAll() }
+                    smallButton("xmark", help: tr("Vider", "Clear")) { model.shelf.removeAll() }
                 }
             }
         }
@@ -2674,8 +2761,8 @@ struct ShelfItem: View {
                 .resizable()
                 .frame(width: 34, height: 34)
             Text(url.lastPathComponent)
-                .font(.system(size: 9))
-                .foregroundStyle(.white.opacity(0.8))
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.9))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(width: 58)
@@ -2683,9 +2770,9 @@ struct ShelfItem: View {
         .onDrag { NSItemProvider(contentsOf: url) ?? NSItemProvider() }
         .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
         .contextMenu {
-            Button("Ouvrir") { NSWorkspace.shared.open(url) }
-            Button("Afficher dans le Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-            Button("Retirer") { model.shelf.removeAll { $0 == url } }
+            Button(tr("Ouvrir", "Open")) { NSWorkspace.shared.open(url) }
+            Button(tr("Afficher dans le Finder", "Show in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            Button(tr("Retirer", "Remove")) { model.shelf.removeAll { $0 == url } }
         }
     }
 }
@@ -2706,42 +2793,56 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Modules") {
-                Toggle("Musique (Spotify, Musique, Héon)", isOn: $prefs.music)
-                Toggle("Téléchargements terminés", isOn: $prefs.downloads)
+                Toggle(tr("Musique (Spotify, Musique, Héon)", "Music (Spotify, Music, Héon)"), isOn: $prefs.music)
+                if prefs.music {
+                    ForEach(Player.all.filter { model.automationDenied.contains($0) }, id: \.self) { p in
+                        Text(tr("Autorise NotchIsland à contrôler \(p.rawValue) dans Réglages Système › Confidentialité et sécurité › Automatisation.",
+                                "Allow NotchIsland to control \(p.rawValue) in System Settings › Privacy & Security › Automation."))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Toggle(tr("Téléchargements terminés", "Finished downloads"), isOn: $prefs.downloads)
                 Toggle("Notifications", isOn: $prefs.notifications)
-                Toggle("AirPods et casques", isOn: $prefs.airpods)
-                Toggle("Alerte batterie faible", isOn: $prefs.lowBattery)
-                Toggle("Animation de charge", isOn: $prefs.charging)
-                Toggle("Indicateur micro et caméra", isOn: $prefs.privacy)
-                Toggle("Volume et luminosité dans le notch", isOn: $prefs.hud)
+                Toggle(tr("AirPods et casques", "AirPods and headphones"), isOn: $prefs.airpods)
+                Toggle(tr("Alerte batterie faible", "Low battery alert"), isOn: $prefs.lowBattery)
+                Toggle(tr("Animation de charge", "Charging animation"), isOn: $prefs.charging)
+                Toggle(tr("Indicateur micro et caméra", "Microphone and camera indicator"), isOn: $prefs.privacy)
+                Toggle(tr("Volume et luminosité dans le notch", "Volume and brightness in the notch"), isOn: $prefs.hud)
                 HStack {
-                    Toggle("Live Activities de l'iPhone", isOn: $prefs.liveActivities)
+                    Toggle(tr("Live Activities de l'iPhone", "iPhone Live Activities"), isOn: $prefs.liveActivities)
                     Spacer()
-                    Button("Tester") { model.demoLive() }.disabled(!prefs.liveActivities)
+                    Button(tr("Tester", "Test")) { model.demoLive() }.disabled(!prefs.liveActivities || !model.islandVisible)
                 }
                 if prefs.liveActivities && !CGPreflightScreenCaptureAccess() {
                     HStack {
-                        Text("Logos (équipes…) : autoriser l'Enregistrement de l'écran.").font(.caption)
+                        Text(tr("Logos (équipes…) : autoriser l'Enregistrement de l'écran.",
+                                "Logos (teams…): allow Screen Recording.")).font(.caption)
                         Spacer()
-                        Button("Autoriser") { _ = CGRequestScreenCaptureAccess() }
+                        Button(tr("Autoriser", "Allow")) { _ = CGRequestScreenCaptureAccess() }
                     }
                 }
+                Button(tr("Aperçu des bannières", "Preview the banners")) { model.demoBanners() }
+                    .disabled(!model.islandVisible)
                 if (prefs.hud || prefs.notifications || prefs.liveActivities) && !AXIsProcessTrusted() {
-                    Text("Autorise NotchIsland dans Réglages Système › Confidentialité › Accessibilité.")
+                    Text(tr("Autorise NotchIsland dans Réglages Système › Confidentialité › Accessibilité.",
+                            "Allow NotchIsland in System Settings › Privacy & Security › Accessibility."))
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
             }
-            Section("Ouverture au survol") {
-                slider("Délai avant ouverture", value: $prefs.hoverDelay, range: 0...0.6, step: 0.05)
-                slider("Ignorer après une frappe", value: $prefs.typingGuard, range: 0...2, step: 0.1)
+            Section(tr("Ouverture au survol", "Open on hover")) {
+                slider(tr("Délai avant ouverture", "Delay before opening"), value: $prefs.hoverDelay, range: 0...0.6, step: 0.05)
+                slider(tr("Ignorer après une frappe", "Ignore after typing"), value: $prefs.typingGuard, range: 0...2, step: 0.1)
             }
-            Section("Général") {
-                Toggle("Lancer au démarrage", isOn: Binding(get: { model.launchAtLogin },
-                                                            set: { _ in model.toggleLaunchAtLogin() }))
+            Section(tr("Général", "General")) {
+                Toggle(tr("Lancer au démarrage", "Launch at login"), isOn: Binding(get: { model.launchAtLogin },
+                                                                                   set: { _ in model.toggleLaunchAtLogin() }))
+                Toggle(tr("Encoche virtuelle (Mac sans encoche ou capot fermé)",
+                          "Virtual notch (Mac without a notch, or lid closed)"), isOn: $prefs.virtualNotch)
             }
-            Section("Mises à jour") {
-                Toggle("Vérifier automatiquement", isOn: $prefs.autoUpdate)
+            Section(tr("Mises à jour", "Updates")) {
+                Toggle(tr("Vérifier automatiquement", "Check automatically"), isOn: $prefs.autoUpdate)
                 HStack {
                     Text("Version \(updater.current)").foregroundStyle(.secondary)
                     Spacer()
@@ -2750,7 +2851,7 @@ struct SettingsView: View {
             }
             HStack {
                 Spacer()
-                Button("Quitter NotchIsland") { NSApp.terminate(nil) }
+                Button(tr("Quitter NotchIsland", "Quit NotchIsland")) { NSApp.terminate(nil) }
             }
         }
         .formStyle(.grouped)
@@ -2761,19 +2862,16 @@ struct SettingsView: View {
         switch updater.status {
         case .checking:
             ProgressView().controlSize(.small)
-        case .downloading:
-            ProgressView().controlSize(.small)
-            Text("Téléchargement…").foregroundStyle(.secondary)
         case .available(let v):
-            Button("Installer \(v)") { updater.install() }.buttonStyle(.borderedProminent)
+            Button(tr("Voir la version \(v)", "View version \(v)")) { updater.openRelease() }.buttonStyle(.borderedProminent)
         case .upToDate:
-            Text("À jour").foregroundStyle(.green)
-            Button("Vérifier") { updater.check(silent: false) }
+            Text(tr("À jour", "Up to date")).foregroundStyle(.green)
+            Button(tr("Vérifier", "Check")) { updater.check(silent: false) }
         case .failed(let msg):
             Text(msg).foregroundStyle(.red)
-            Button("Réessayer") { updater.check(silent: false) }
+            Button(tr("Réessayer", "Retry")) { updater.check(silent: false) }
         case .idle:
-            Button("Vérifier") { updater.check(silent: false) }
+            Button(tr("Vérifier", "Check")) { updater.check(silent: false) }
         }
     }
 
@@ -2781,7 +2879,7 @@ struct SettingsView: View {
         LabeledContent(title) {
             HStack {
                 Slider(value: value, in: range, step: step).frame(width: 160)
-                Text(String(format: "%.2f s", value.wrappedValue).replacingOccurrences(of: ".", with: ","))
+                Text(String(format: "%.2f s", value.wrappedValue).replacingOccurrences(of: ".", with: tr(",", ".")))
                     .monospacedDigit()
                     .frame(width: 52, alignment: .trailing)
             }
@@ -2796,7 +2894,7 @@ enum SettingsWindow {
         if window == nil {
             let host = NSHostingController(rootView: SettingsView(prefs: .shared, model: model, updater: .shared))
             let w = NSWindow(contentViewController: host)
-            w.title = "Réglages NotchIsland"
+            w.title = tr("Réglages NotchIsland", "NotchIsland Settings")
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
             w.center()
@@ -2804,6 +2902,91 @@ enum SettingsWindow {
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+// MARK: - Accueil (premier lancement)
+
+struct WelcomeView: View {
+    @ObservedObject var prefs: Prefs
+    @ObservedObject var model: NotchModel
+    let done: () -> Void
+
+    private var hasNotch: Bool { NSScreen.screens.contains { $0.safeAreaInsets.top > 0 } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tr("Bienvenue dans NotchIsland", "Welcome to NotchIsland")).font(.title2.bold())
+                Text(tr("macOS va te demander certaines autorisations. Voici à quoi elles servent.",
+                        "macOS will ask you for a few permissions. Here is what they are for."))
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                row("accessibility", tr("Accessibilité", "Accessibility"),
+                    tr("Pour afficher tes notifications et Live Activities, et gérer les touches de volume et de luminosité.",
+                       "To show your notifications and Live Activities, and handle the volume and brightness keys."))
+                row("music.note", tr("Automatisation", "Automation"),
+                    tr("Pour lire le morceau en cours et contrôler la lecture.",
+                       "To read the current track and control playback."))
+                row("waveform", tr("Enregistrement audio", "Audio recording"),
+                    tr("Pour animer l'onde avec le niveau du son ; rien n'est enregistré.",
+                       "To animate the wave with the sound level; nothing is recorded."))
+                row("airpodspro", "Bluetooth",
+                    tr("Pour afficher la batterie de tes AirPods à la connexion.",
+                       "To show your AirPods battery when they connect."))
+                row("rectangle.dashed.badge.record", tr("Enregistrement de l'écran (facultatif)", "Screen Recording (optional)"),
+                    tr("Pour recopier les logos des Live Activities, par exemple ceux des équipes.",
+                       "To copy the logos from Live Activities, such as team logos."))
+            }
+            if !hasNotch {
+                Toggle(tr("Afficher une encoche virtuelle (aucun écran à encoche détecté)",
+                          "Show a virtual notch (no screen with a notch detected)"), isOn: $prefs.virtualNotch)
+            }
+            HStack {
+                Button(tr("Voir l'aperçu", "Show preview")) { model.demoBanners() }
+                    .disabled(!model.islandVisible)
+                Spacer()
+                Button(tr("Continuer", "Continue"), action: done).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+    }
+
+    private func row(_ icon: String, _ name: String, _ why: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon).font(.system(size: 18)).frame(width: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 13, weight: .semibold))
+                Text(why).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+enum WelcomeWindow {
+    private static var window: NSWindow?
+    private static var observer: NSObjectProtocol?
+
+    /// `onClose` est appelé que l'on clique sur Continuer ou sur la croix
+    static func show(model: NotchModel, onClose: @escaping () -> Void) {
+        let view = WelcomeView(prefs: .shared, model: model) { window?.close() }
+        let w = NSWindow(contentViewController: NSHostingController(rootView: view))
+        w.title = "NotchIsland"
+        w.styleMask = [.titled, .closable]
+        w.isReleasedWhenClosed = false
+        w.center()
+        window = w
+        observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                          object: w, queue: .main) { _ in
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            onClose()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -2842,6 +3025,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Tout premier lancement (pas une mise à jour) : accueil à montrer, jusqu'à ce qu'il soit fermé
+        if !UserDefaults.standard.bool(forKey: "didSetupLoginItem") {
+            UserDefaults.standard.set(true, forKey: "welcomePending")
+        }
+        model.onboarding = UserDefaults.standard.bool(forKey: "welcomePending")
+
         LoginItem.setupOnFirstLaunch()
         model.launchAtLogin = LoginItem.enabled
 
@@ -2856,7 +3045,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.acceptsMouseMovedEvents = true
         panel.contentView = NSHostingView(rootView: NotchView(model: model))
 
-        layout()   // affiche le panneau seulement s'il y a un écran à encoche
+        layout()   // affiche le panneau s'il y a un écran à encoche, ou si l'encoche virtuelle est activée
+        prefs.$virtualNotch.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.layout() }   // après l'enregistrement de la nouvelle valeur
+        }.store(in: &bag)
 
         NotificationCenter.default.addObserver(self, selector: #selector(layout),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -2901,7 +3093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.prefs.notifications else { return }
             self.model.showBanner(.notification(n), duration: 4.5)
         }
-        notifs.start()
+        if !model.onboarding { notifs.start() }   // sinon après l'accueil
 
         // Live Activities de l'iPhone (pastille de la barre des menus) → dans l'encoche
         liveWatcher.onChange = { [weak self] la in
@@ -2993,6 +3185,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         model.refreshMedia()
         model.refreshBattery()
+
+        if model.onboarding {
+            WelcomeWindow.show(model: model) { [weak self] in self?.finishOnboarding() }
+        }
+    }
+
+    private func finishOnboarding() {
+        UserDefaults.standard.set(false, forKey: "welcomePending")
+        model.onboarding = false
+        notifs.start()
+        model.refreshMedia()
     }
 
     func outputChanged() {
@@ -3021,7 +3224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timers.append(t)
     }
 
-    @objc func tickAudio() { model.audio.tick() }
+    @objc func tickAudio() { if !model.onboarding { model.audio.tick() } }
 
     @objc func downloadFinished(_ n: Notification) {
         guard prefs.downloads, let path = n.object as? String, !path.isEmpty else { return }
@@ -3102,18 +3305,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func layout() {
-        // Uniquement sur un écran avec encoche (ex. MacBook) : sinon on se cache
-        guard let notched = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) else {
+        // Écran avec encoche (ex. MacBook) ; sinon écran principal si l'encoche virtuelle est activée ; sinon on se cache
+        let notched = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 })
+        guard let target = notched ?? (prefs.virtualNotch ? NSScreen.screens.first : nil) else {
             screen = nil
+            model.islandVisible = false
             cancelHover()
             model.expanded = false
             panel.ignoresMouseEvents = true
             panel.orderOut(nil)
             return
         }
-        screen = notched
+        screen = target
+        model.islandVisible = true
         let f = screen.frame
-        if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
+        if notched == nil {
+            // Hauteur de la barre des menus, bornée (elle vaut 0 quand la barre est masquée)
+            let bar = f.maxY - screen.visibleFrame.maxY
+            model.notch = CGSize(width: 185, height: min(max(bar, 24), 32))
+        } else if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
             model.notch = CGSize(width: f.width - l.width - r.width, height: screen.safeAreaInsets.top)
         } else {
             model.notch = CGSize(width: 185, height: screen.safeAreaInsets.top)
@@ -3154,7 +3364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rect(_ s: CGSize, pad: CGFloat = 0) -> NSRect {
         let f = screen.frame
         return NSRect(x: f.midX - s.width / 2 - pad, y: f.maxY - s.height - pad,
-                      width: s.width + pad * 2, height: s.height + pad)
+                      width: s.width + pad * 2, height: s.height + pad + 1)   // +1 : le bord haut de l'écran compte
     }
 
     func handleMouse(_ e: NSEvent, external: Bool) {

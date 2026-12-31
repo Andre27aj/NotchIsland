@@ -35,6 +35,7 @@ done
 lipo -create "$OUT/NotchIsland-arm64" "$OUT/NotchIsland-x86_64" -output "$APP/Contents/MacOS/NotchIsland"
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp -R Resources/*.lproj "$APP/Contents/Resources/"   # demandes d'autorisation en français / anglais
 if [[ -n "${SIGN_ID:-}" ]]; then
   echo "🔏 Signing with $SIGN_ID…"
   codesign --force --deep --options runtime --timestamp \

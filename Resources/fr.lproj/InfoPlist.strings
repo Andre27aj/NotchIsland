@@ -1,0 +1,3 @@
+"NSBluetoothAlwaysUsageDescription" = "NotchIsland affiche la batterie de tes AirPods quand ils se connectent.";
+"NSAudioCaptureUsageDescription" = "NotchIsland mesure le niveau du son pour animer l'onde (rien n'est enregistré).";
+"NSAppleEventsUsageDescription" = "NotchIsland lit le morceau en cours et contrôle Spotify / Musique.";
